@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Framespik C³ Cloud</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  /* Framespik desktop tokens v3 (light). */
+  :root {
+    --bg: #ffffff; --subtle: #f5f5f5; --muted: #ebebeb; --border: #e0e0e0;
+    --text: #0b0b0b; --text2: #6f6f6f; --text3: #a1a1a1;
+    --accent: #f26a2e; --accent-subtle: #fff4ed; --success: #22a559; --success-subtle: #ebf8ef;
+    --radius-card: 20px; --radius-md: 12px;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 13px/20px Inter, system-ui, sans-serif; }
+  main { max-width: 1080px; margin: 0 auto; padding: 32px 20px 64px; }
+  h1 { font-size: 28px; line-height: 36px; font-weight: 600; letter-spacing: -0.4px; margin: 0; }
+  h2 { font-size: 20px; line-height: 28px; font-weight: 600; margin: 32px 0 12px; }
+  .sub { color: var(--text2); font-size: 12px; line-height: 16px; }
+  a { color: inherit; text-decoration: none; }
+  .back { display: inline-flex; align-items: center; gap: 6px; color: var(--text2); margin-bottom: 16px; cursor: pointer; }
+  .events { display: grid; gap: 12px; margin-top: 24px; }
+  .card { background: var(--subtle); border-radius: var(--radius-card); padding: 20px; display: flex; justify-content: space-between; align-items: center; gap: 12px; transition: transform .16s; }
+  .card:hover { transform: scale(.995); }
+  .title { font-size: 16px; line-height: 24px; font-weight: 600; }
+  .pill { font-size: 11px; line-height: 14px; font-weight: 500; padding: 4px 10px; border-radius: 999px; background: var(--accent-subtle); color: #d9561c; white-space: nowrap; }
+  .pill.done { background: var(--success-subtle); color: var(--success); }
+  .people { display: flex; gap: 12px; overflow-x: auto; padding-bottom: 4px; }
+  .person { width: 72px; flex: none; text-align: center; color: var(--text2); font-size: 11px; font-weight: 500; }
+  .person img { width: 64px; height: 64px; border-radius: 50%; border: 2px solid var(--accent); padding: 2px; object-fit: cover; display: block; margin: 0 auto 4px; background: var(--muted); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px; }
+  .tile { position: relative; aspect-ratio: 1; border-radius: var(--radius-md); overflow: hidden; background: var(--muted); cursor: pointer; }
+  .tile img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .badge { position: absolute; top: 6px; right: 6px; background: var(--accent); color: #fff; font-size: 11px; font-weight: 500; padding: 2px 8px; border-radius: 999px; }
+  .kind { position: absolute; left: 6px; bottom: 6px; background: rgba(11,11,11,.4); color: #fff; font-size: 11px; font-weight: 500; padding: 2px 8px; border-radius: 999px; }
+  .empty { color: var(--text2); padding: 48px 0; text-align: center; }
+  .viewer { position: fixed; inset: 0; background: rgba(11,11,11,.4); display: none; align-items: center; justify-content: center; padding: 20px; }
+  .viewer.open { display: flex; }
+  .panel { background: var(--bg); border-radius: 24px; max-width: 1000px; width: 100%; max-height: 100%; overflow: auto; padding: 20px; display: grid; gap: 16px; }
+  .frame { position: relative; border-radius: var(--radius-md); overflow: hidden; background: var(--muted); }
+  .frame img { width: 100%; display: block; }
+  .box { position: absolute; border: 2px solid #fff; border-radius: 6px; cursor: pointer; }
+  .box.on { border-color: var(--accent); }
+  .box span { position: absolute; top: 2px; left: 2px; background: rgba(11,11,11,.4); color: #fff; font-size: 11px; font-weight: 500; padding: 0 4px; border-radius: 6px; }
+  .box.on span { background: var(--accent); }
+  .facedata { display: flex; gap: 16px; align-items: flex-start; }
+  .facedata img { width: 112px; height: 112px; border-radius: var(--radius-md); background: var(--muted); }
+  table { border-collapse: collapse; width: 100%; }
+  td { padding: 6px 0; border-bottom: 1px solid var(--muted); }
+  td:last-child { text-align: right; font-weight: 500; }
+  .close { justify-self: end; border: 1px solid var(--border); background: var(--bg); border-radius: 999px; padding: 6px 16px; font: inherit; font-weight: 500; cursor: pointer; }
+</style>
+</head>
+<body>
+<main id="app"><p class="empty">Loading…</p></main>
+<div class="viewer" id="viewer"><div class="panel" id="panel"></div></div>
+<script>
+  const app = document.getElementById('app');
+  const viewer = document.getElementById('viewer');
+  const panel = document.getElementById('panel');
+
+  const esc = text => String(text ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+  const fixed = (v, d = 2) => (typeof v === 'number' ? v.toFixed(d) : '–');
+  const degrees = tan => (typeof tan === 'number' ? `${Math.round((Math.atan(tan) * 180) / Math.PI)}°` : '–');
+  const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+
+  async function getJson(path) {
+    const response = await fetch(path, { cache: 'no-store' });
+    if (!response.ok) throw new Error(`${response.status}`);
+    return response.json();
+  }
+
+  async function showEvents() {
+    const { events } = await getJson('/v1/events');
+    events.sort((a, b) => b.uploadedAt - a.uploadedAt);
+    app.innerHTML = `
+      <h1>Framespik C³ Cloud</h1>
+      <div class="sub">Photos uploaded from the phone app, with their face scans</div>
+      <div class="events">${events.length ? events.map(event => `
+        <a class="card" href="#/e/${encodeURIComponent(event.id)}">
+          <div><div class="title">${esc(event.name)}</div>
+          <div class="sub">${plural(event.photos, 'photo', 'photos')}${event.manifest ? ` · ${plural(event.manifest.faces, 'face', 'faces')} · ${plural(event.manifest.people, 'person', 'people')}` : ''}${event.device ? ` · ${esc(event.device)}` : ''}</div></div>
+          <span class="pill ${event.isComplete ? 'done' : ''}">${event.isComplete ? 'Complete' : 'Uploading'}</span>
+        </a>`).join('') : '<p class="empty">Nothing uploaded yet.</p>'}</div>`;
+  }
+
+  let current = null;
+
+  async function showEvent(id) {
+    current = await getJson(`/v1/events/${encodeURIComponent(id)}`);
+    const { event, manifest, photos, people } = current;
+    app.innerHTML = `
+      <a class="back" href="#/">← All events</a>
+      <h1>${esc(event.name || id)}</h1>
+      <div class="sub">${plural(photos.length, 'photo', 'photos')}${manifest ? ` · ${plural(manifest.faces, 'face', 'faces')}` : ''} · ${manifest ? 'complete' : 'still uploading'}${event.device ? ` · sent from ${esc(event.device)}` : ''}</div>
+      ${people.length ? `<h2>People <span class="sub">${plural(people.length, 'person', 'people')}</span></h2>
+      <div class="people">${people.map(person => `
+        <div class="person">${person.coverUrl ? `<img src="${esc(person.coverUrl)}" alt="">` : ''}${plural(person.photoIds.length, 'photo', 'photos')}</div>`).join('')}</div>` : ''}
+      <h2>Photos</h2>
+      <div class="grid">${photos.map((photo, i) => `
+        <div class="tile" data-i="${i}">
+          ${photo.jpegUrl ? `<img loading="lazy" src="${esc(photo.jpegUrl)}" alt="">` : ''}
+          ${photo.isComplete ? `<span class="badge">${plural(photo.faces.length, 'face', 'faces')}</span>` : ''}
+          <span class="kind">${photo.rawName ? 'RAW+JPG' : 'JPG'}</span>
+        </div>`).join('')}</div>`;
+    app.querySelectorAll('.tile').forEach(tile => tile.addEventListener('click', () => openPhoto(Number(tile.dataset.i))));
+  }
+
+  function openPhoto(i, selected = -1) {
+    const photo = current.photos[i];
+    const [w, h] = photo.WH || [1, 1];
+    const face = photo.faces[selected];
+    panel.innerHTML = `
+      <button class="close" id="close">Close</button>
+      <div class="title">${esc(photo.id)} <span class="sub">${plural(photo.faces.length, 'face', 'faces')} · tap a face for its scan data</span></div>
+      <div class="frame">
+        ${photo.jpegUrl ? `<img src="${esc(photo.jpegUrl)}" alt="">` : ''}
+        ${photo.faces.map((f, n) => {
+          const [[x1, y1], , [x2, y2]] = f.facePosition;
+          return `<div class="box ${n === selected ? 'on' : ''}" data-n="${n}" style="left:${(x1 / w) * 100}%;top:${(y1 / h) * 100}%;width:${((x2 - x1) / w) * 100}%;height:${((y2 - y1) / h) * 100}%"><span>${n + 1}</span></div>`;
+        }).join('')}
+      </div>
+      ${face ? `<div class="facedata">
+        ${face.cropUrl ? `<img src="${esc(face.cropUrl)}" alt="">` : ''}
+        <table>
+          <tr><td>Person</td><td>${esc(face.personId || '–')}</td></tr>
+          <tr><td>Quality score</td><td>${fixed(face.qualityScore)}</td></tr>
+          <tr><td>Detection score</td><td>${fixed(face.detConf, 3)}</td></tr>
+          <tr><td>Sharpness</td><td>${fixed(face.sharpness, 0)}</td></tr>
+          <tr><td>Head turn (yaw)</td><td>${fixed(face.yawRatio)}</td></tr>
+          <tr><td>Head tilt (roll)</td><td>${degrees(face.rollTan)}</td></tr>
+          <tr><td>Clean reference</td><td>${face.isCleanReference ? 'Yes' : 'No'}</td></tr>
+          <tr><td>Mask / glasses</td><td>${face.isGadget ? 'Yes' : 'No'}</td></tr>
+          <tr><td>Embedding</td><td>${face.embeddingSize} numbers</td></tr>
+        </table></div>` : ''}`;
+    panel.querySelector('#close').addEventListener('click', () => viewer.classList.remove('open'));
+    panel.querySelectorAll('.box').forEach(box => box.addEventListener('click', () => openPhoto(i, Number(box.dataset.n))));
+    viewer.classList.add('open');
+  }
+
+  viewer.addEventListener('click', e => { if (e.target === viewer) viewer.classList.remove('open'); });
+
+  async function route() {
+    viewer.classList.remove('open');
+    const match = location.hash.match(/^#\/e\/(.+)$/);
+    try {
+      if (match) await showEvent(decodeURIComponent(match[1]));
+      else await showEvents();
+    } catch (e) {
+      app.innerHTML = `<p class="empty">Could not load (${esc(e.message)}). Try again in a moment.</p>`;
+    }
+  }
+  window.addEventListener('hashchange', route);
+  route();
+</script>
+</body>
+</html>

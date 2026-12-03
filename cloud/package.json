@@ -1,0 +1,11 @@
+{
+  "name": "framespik-c3-cloud",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Framespik C3 cloud (test): receives uploads from the phone into Vercel Blob and shows them.",
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "@vercel/blob": "2.9.0"
+  }
+}
