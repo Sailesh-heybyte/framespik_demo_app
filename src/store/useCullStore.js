@@ -1,15 +1,16 @@
 import { create } from 'zustand';
-import { ALL_BUCKETS } from '../cull/constants';
+import { ALL_BUCKETS, DEFAULT_PLAN } from '../cull/desktopRules';
 
 const EMPTY_SESSION = {
   sessionId: '',
-  status: 'idle', // idle | running | done | error | cancelled
+  status: 'idle', // idle | running | done | error
   percent: 0,
   processed: 0,
   total: 0,
-  strictness: 'M',
   error: '',
-  images: [], // { photoId, bucket, starRating, bucketOverride, thumbPath }
+  plan: null, // the plan the shown cull ran with (the desktop's runPlan)
+  summary: {},
+  images: [], // the engine's rows, one per file, as the desktop gets them
 };
 
 const EMPTY_EDIT = {
@@ -23,16 +24,27 @@ const EMPTY_EDIT = {
   previews: {}, // photoId -> local file path
 };
 
+const EMPTY_VIEW = {
+  visible: [...ALL_BUCKETS],
+  mySelectionsOn: false,
+  warningsOnly: false,
+  orientation: 'all',
+  composition: 'all',
+  sort: 'capture',
+};
+
 /*
- * Cull and auto-edit session state. Only src/engine writes it (from native events
- * and API responses); screens read it and call engine actions.
+ * Cull and auto-edit state. Only src/engine writes the session and decisions (from native events
+ * and answers); screens read it and change the plan and the view. Decisions are the desktop's:
+ * imageId -> { flag: 'pick' | '', stars: 0-5, bucketOverride }.
  */
 export const useCullStore = create(set => ({
   eventId: '',
   nativeCull: null, // null = unknown | true | false
   session: { ...EMPTY_SESSION },
-  decisions: {}, // photoId -> { starRating, bucketOverride }
-  activeBuckets: [...ALL_BUCKETS],
+  decisions: {},
+  plan: { ...DEFAULT_PLAN },
+  view: { ...EMPTY_VIEW },
   edit: { ...EMPTY_EDIT },
 
   openEvent: eventId =>
@@ -40,7 +52,8 @@ export const useCullStore = create(set => ({
       eventId,
       session: { ...EMPTY_SESSION },
       decisions: {},
-      activeBuckets: [...ALL_BUCKETS],
+      plan: { ...DEFAULT_PLAN },
+      view: { ...EMPTY_VIEW },
       edit: { ...EMPTY_EDIT },
       nativeCull: null,
     }),
@@ -52,32 +65,34 @@ export const useCullStore = create(set => ({
       session: { ...EMPTY_SESSION, ...state.session, ...patch },
     })),
 
+  // Progress events carry no rows: the rows already shown stay until a full session arrives.
   mergeSession: patch =>
     set(state => {
       const next = { ...state.session, ...patch };
-      if (patch.images) {
-        next.images = patch.images;
+      if (!patch.images) {
+        next.images = state.session.images;
       }
       return { session: next };
     }),
 
-  setDecision: (photoId, decision) =>
-    set(state => ({
-      decisions: { ...state.decisions, [photoId]: { ...state.decisions[photoId], ...decision } },
-    })),
+  setDecisions: decisions => set({ decisions: decisions || {} }),
 
-  setActiveBuckets: activeBuckets => set({ activeBuckets }),
-
-  toggleBucket: bucket =>
+  // The desktop's decide(): merged, and dropped once it holds nothing.
+  decide: (imageId, change) =>
     set(state => {
-      const on = new Set(state.activeBuckets);
-      if (on.has(bucket)) {
-        on.delete(bucket);
+      const merged = { ...(state.decisions[imageId] || {}), ...change };
+      const next = { ...state.decisions };
+      if (!merged.flag && !merged.stars && !('bucketOverride' in merged)) {
+        delete next[imageId];
       } else {
-        on.add(bucket);
+        next[imageId] = merged;
       }
-      return { activeBuckets: [...on] };
+      return { decisions: next };
     }),
+
+  setPlan: plan => set({ plan }),
+
+  setView: patch => set(state => ({ view: { ...state.view, ...patch } })),
 
   setEdit: patch =>
     set(state => ({
@@ -91,13 +106,6 @@ export const useCullStore = create(set => ({
         previews: { ...state.edit.previews, [photoId]: previewPath },
       },
     })),
-
-  resetCull: () =>
-    set({
-      session: { ...EMPTY_SESSION },
-      decisions: {},
-      activeBuckets: [...ALL_BUCKETS],
-    }),
 
   resetEdit: () => set({ edit: { ...EMPTY_EDIT } }),
 }));

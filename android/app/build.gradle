@@ -1,7 +1,6 @@
 apply plugin: "com.android.application"
 apply plugin: "org.jetbrains.kotlin.android"
 apply plugin: "com.facebook.react"
-apply plugin: "com.chaquo.python"
 
 /**
  * This is the configuration block to customize your React Native Android app.
@@ -86,7 +85,6 @@ android {
         versionCode 1
         versionName "1.0"
         ndk {
-            // Chaquopy ships a 64-bit interpreter. The release APK is arm64.
             abiFilters "arm64-v8a"
         }
     }
@@ -116,37 +114,6 @@ android {
             minifyEnabled enableProguardInReleaseBuilds
             proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
         }
-    }
-}
-
-// The desktop cullGrade package, copied in before each build (see syncDesktopPython).
-chaquopy {
-    defaultConfig {
-        version "3.10"
-        // OpenCV's Android wheel is built for 3.10. Homebrew: brew install python@3.10
-        buildPython "/opt/homebrew/bin/python3.10"
-        pip {
-            install "numpy"
-            install "Pillow"
-            install "opencv-python-headless"
-        }
-    }
-}
-
-def desktopDjango = file("../../../desktop/resources/django")
-tasks.register("syncDesktopPython", Copy) {
-    from(desktopDjango) {
-        include "photoCulling/**/*.py"
-        include "utility/**/*.py"
-        exclude "**/tests/**"
-        exclude "**/__pycache__/**"
-    }
-    into layout.projectDirectory.dir("src/main/python/desktop_django")
-}
-preBuild.dependsOn syncDesktopPython
-tasks.configureEach { task ->
-    if (task.name.startsWith("merge") && task.name.endsWith("PythonSources")) {
-        task.dependsOn syncDesktopPython
     }
 }
 

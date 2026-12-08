@@ -19,6 +19,14 @@
 //   fpk_probe report <photo>                        → the same JSON FpkNative.imagingReport gives on the phone
 //   fpk_probe orient                                → compose/split/clean_turn tables
 //   fpk_probe sourceorient <photo>
+//   fpk_probe faces <rgb.px> <detect> <landmarks|-> <identity|->  → SCRFD raw, album detect, 106 points, ArcFace
+//   fpk_probe subjects <photo> <detect> <landmarks> <identity>  → analyze_subjects as JSON
+//   fpk_probe analyze <photo> <detect> <landmarks> <identity>   → _analyze_one's FrameRecord as JSON
+//   fpk_probe scene <detect> <landmarks> <identity> <scene-embed> <photo>...   → embedVec per photo
+//   fpk_probe session <detect> <landmarks> <identity> <scene-embed> <shootType|-> <photo>...   → finish_session JSON
+//   fpk_probe app <modelsDir> <recordsDir> <optionsJson> <photo>...   → cullSession via saved records
+//   fpk_probe normcrop <rgb.px> <x1 y1 ... x5 y5> <out.px>       → face_align.norm_crop (112)
+//   fpk_probe edit-selftest <inputDir> <outDir>                  → case list only, no pixels
 //
 // A .px file is "<width> <height> <channels>\n" then the packed pixels.
 #include <cinttypes>
@@ -32,11 +40,19 @@
 #include "diagnostics.h"
 #include "embed.h"
 #include "exif_read.h"
+#include "insight.h"
+#include "subjects.h"
+#include "analyze.h"
+#include "scene.h"
+#include "session.h"
+#include "cull_api.h"
+#include <opencv2/imgproc.hpp>
 #include "face_crop.h"
 #include "measure.h"
 #include "orientation.h"
 #include "open_image.h"
 #include "pil_image.h"
+#include "edit_api.h"
 
 using namespace fpk::img;
 
@@ -167,8 +183,201 @@ int main(int argc, char **argv) {
                     const auto t = splitOrientation(total, exifValue);
                     std::printf("s %d %d %d %d\n", total, exifValue, t.first, t.second ? 1 : 0);
                 }
+        } else if (cmd == "faces") {
+            const PilImage rgb = readPx(argv[2]);
+            const auto packed = rgb.packed();
+            cv::Mat mat(rgb.height(), rgb.width(), CV_8UC3, const_cast<uint8_t *>(packed.data()));
+            cv::Mat bgr;
+            cv::cvtColor(mat, bgr, cv::COLOR_RGB2BGR);
+            const std::string lm = argv[4], id = argv[5];
+            fpk::faces::FaceModels models(argv[3], id == "-" ? "" : id, lm == "-" ? "" : lm);
+            auto dump = [](const std::vector<fpk::faces::Detection> &dets) {
+                std::printf("[");
+                for (size_t i = 0; i < dets.size(); ++i) {
+                    const auto &d = dets[i];
+                    std::printf("%s[\"%a\",\"%a\",\"%a\",\"%a\",\"%a\"", i ? "," : "", d.x1, d.y1, d.x2, d.y2, d.score);
+                    for (const auto &p : d.kps) std::printf(",\"%a\",\"%a\"", p.x, p.y);
+                    std::printf("]");
+                }
+                std::printf("]");
+            };
+            std::printf("{\"raw\":");
+            dump(models.scrfdRaw(bgr));
+            const auto album = models.detect(bgr, 0.70, true);
+            std::printf(",\"album\":");
+            dump(album);
+            std::printf(",\"landmarks\":");
+            const auto points = models.landmarks106(bgr, album);
+            if (!points) {
+                std::printf("null");
+            } else {
+                std::printf("[");
+                for (size_t i = 0; i < points->size(); ++i) {
+                    std::printf("%s[", i ? "," : "");
+                    for (size_t k = 0; k < (*points)[i].size(); ++k)
+                        std::printf("%s\"%a\",\"%a\"", k ? "," : "", (*points)[i][k].x, (*points)[i][k].y);
+                    std::printf("]");
+                }
+                std::printf("]");
+            }
+            std::vector<fpk::faces::Kps> kps;
+            for (const auto &d : album) kps.push_back(d.kps);
+            const auto vecs = models.embed(bgr, kps);
+            std::printf(",\"embeddings\":[");
+            for (size_t i = 0; i < vecs.size(); ++i) {
+                std::printf("%s[", i ? "," : "");
+                for (size_t k = 0; k < vecs[i].size(); ++k) std::printf("%s\"%a\"", k ? "," : "", vecs[i][k]);
+                std::printf("]");
+            }
+            std::printf("]}\n");
+        } else if (cmd == "subjects") {
+            auto [thumb, detect] = decodeForAnalysis(argv[2]);
+            auto toMat = [](const PilImage &image) {
+                const auto packed = image.packed();
+                cv::Mat m(image.height(), image.width(), CV_8UC3);
+                std::memcpy(m.data, packed.data(), packed.size());
+                return m;
+            };
+            const cv::Mat rgb = toMat(thumb);
+            const cv::Mat det = detect ? toMat(*detect) : cv::Mat();
+            fpk::faces::FaceModels models(argv[3], argv[5], argv[4]);
+            const auto s = fpk::cull::analyzeSubjects(rgb, argv[2], det, models);
+            auto opt = [](const std::optional<double> &v) {
+                char b[48];
+                if (!v) return std::string("null");
+                std::snprintf(b, sizeof b, "%.17g", *v);
+                return std::string(b);
+            };
+            std::printf("{\"faceCount\":%d,\"primaryFaceCount\":%d,\"eyesOpenWeighted\":%.17g,\"lookingStraight\":%.17g,"
+                        "\"mouthClosed\":%.17g,\"smileScore\":%s,\"subjectSharp\":%.17g,\"subjectSharpRaw\":%s,"
+                        "\"groupEyesOpenRate\":%.17g,\"closedPrimaryCount\":%d,\"colorRich\":%.17g,\"eyeBandMean\":%.17g,"
+                        "\"composeScore\":%.17g,\"mainIndex\":%d,\"standing\":[",
+                        s.faceCount, s.primaryFaceCount, s.eyesOpenWeighted, s.lookingStraight, s.mouthClosed,
+                        opt(s.smileScore).c_str(), s.subjectSharp, opt(s.subjectSharpRaw).c_str(), s.groupEyesOpenRate,
+                        s.closedPrimaryCount, s.colorRich, s.eyeBandMean, s.composeScore, s.mainIndex);
+            for (size_t i = 0; i < s.standing.size(); ++i) std::printf("%s%d", i ? "," : "", s.standing[i]);
+            std::printf("],\"flags\":[");
+            for (size_t i = 0; i < s.flags.size(); ++i) std::printf("%s\"%s\"", i ? "," : "", s.flags[i].c_str());
+            std::printf("],\"faces\":[");
+            for (size_t i = 0; i < s.faces.size(); ++i) {
+                const auto &f = s.faces[i];
+                std::printf("%s{\"cx\":%.17g,\"cy\":%.17g,\"area\":%.17g,\"eyesOpen\":%.17g,\"eyeClosed\":%s,"
+                            "\"eyeUncertain\":%s,\"eyesExcused\":%s,\"glasses\":%s,\"profile\":%s,\"state\":\"%s\","
+                            "\"lidOpen\":%s,\"pitch\":%s,\"mouthOpen\":%s,\"looking\":%.17g,\"yaw\":%.17g,"
+                            "\"mouthClosed\":%.17g,\"sharpRaw\":%.17g,\"eyeBandMean\":%.17g,\"colorSat\":%.17g,"
+                            "\"subjectness\":%.17g,\"weight\":%.17g,\"embedding\":%d}",
+                            i ? "," : "", f.cx, f.cy, f.area, f.eyesOpen, f.eyeClosed ? "true" : "false",
+                            f.eyeUncertain ? "true" : "false", f.eyesExcused ? "true" : "false", f.glasses ? "true" : "false",
+                            f.profile ? "true" : "false", f.eyeSignals.state.c_str(), opt(f.lidOpen).c_str(),
+                            opt(f.pitch).c_str(), opt(f.mouthOpen).c_str(), f.looking, f.yaw, f.mouthClosed, f.sharpRaw,
+                            f.eyeBandMean, f.colorSat, f.subjectness, f.weight, static_cast<int>(f.embedding.size()));
+            }
+            std::printf("]}\n");
+        } else if (cmd == "app") {
+            std::vector<std::string> records;
+            for (int i = 5; i < argc; ++i) {
+                const std::string photo = argv[i];
+                const std::string rec = std::string(argv[3]) + "/" + photo.substr(photo.find_last_of('/') + 1) + ".frame";
+                fpk::cull::analyzePhoto(photo, argv[2], rec);
+                records.push_back(rec);
+            }
+            std::printf("%s\n", fpk::cull::cullSession(records, argv[4]).c_str());
+        } else if (cmd == "session") {
+            fpk::faces::FaceModels models(argv[2], argv[4], argv[3]);
+            fpk::cull::SceneEmbedder scene(argv[5]);
+            // <shootType>[;duplicates;blinks;focus]
+            std::string spec = std::string(argv[6]) == "-" ? "" : argv[6];
+            std::vector<std::string> parts;
+            size_t at = 0;
+            while (true) {
+                const size_t semi = spec.find(';', at);
+                parts.push_back(spec.substr(at, semi == std::string::npos ? std::string::npos : semi - at));
+                if (semi == std::string::npos) break;
+                at = semi + 1;
+            }
+            while (parts.size() < 4) parts.push_back("moderate");
+            const std::string shoot = parts[0];
+            std::vector<fpk::cull::FrameRecord> frames;
+            frames.reserve(argc);
+            for (int i = 7; i < argc; ++i) frames.push_back(fpk::cull::analyzeOne(argv[i], models));
+            std::vector<fpk::cull::FrameRecord *> refs;
+            for (auto &f : frames) refs.push_back(&f);
+            scene.embedPending(refs);
+            const auto metrics = fpk::cull::CullMetrics::make(parts[1], parts[2], parts[3], shoot);
+            std::printf("%s\n", fpk::cull::finishSession(refs, &metrics).c_str());
+        } else if (cmd == "scene") {
+            fpk::faces::FaceModels models(argv[2], argv[4], argv[3]);
+            fpk::cull::SceneEmbedder scene(argv[5]);
+            std::vector<fpk::cull::FrameRecord> frames;
+            for (int i = 6; i < argc; ++i) frames.push_back(fpk::cull::analyzeOne(argv[i], models));
+            std::vector<fpk::cull::FrameRecord *> refs;
+            for (auto &f : frames) refs.push_back(&f);
+            scene.embedPending(refs);
+            std::printf("[");
+            for (size_t i = 0; i < frames.size(); ++i) {
+                std::printf("%s[", i ? "," : "");
+                for (size_t k = 0; k < frames[i].embedVec.size(); ++k) std::printf("%s%.9g", k ? "," : "", frames[i].embedVec[k]);
+                std::printf("]");
+            }
+            std::printf("]\n");
+        } else if (cmd == "analyze") {
+            fpk::faces::FaceModels models(argv[3], argv[5], argv[4]);
+            const auto r = fpk::cull::analyzeOne(argv[2], models);
+            auto num = [](double v) { char b[48]; std::snprintf(b, sizeof b, "%.17g", v); return std::string(b); };
+            auto opt = [&](const std::optional<double> &v) { return v ? num(*v) : std::string("null"); };
+            std::string j = "{";
+            auto field = [&](const char *k, const std::string &v) { j += (j.size() > 1 ? "," : ""); j += "\""; j += k; j += "\":" + v; };
+            auto b = [](bool v) { return std::string(v ? "true" : "false"); };
+            auto list = [](const std::vector<std::string> &v) { std::string o = "["; for (size_t i = 0; i < v.size(); ++i) o += (i ? ",\"" : "\"") + v[i] + "\""; return o + "]"; };
+            field("fileName", "\"" + r.fileName + "\"");
+            field("fileNameIndex", r.fileNameIndex ? std::to_string(*r.fileNameIndex) : "null");
+            field("capturedAt", r.capturedAt ? "\"" + r.capturedAt->iso() + "\"" : "null");
+            field("camera", r.camera ? "\"" + *r.camera + "\"" : "null");
+            field("width", std::to_string(r.width)); field("height", std::to_string(r.height));
+            field("iso", opt(r.iso)); field("exposureTime", opt(r.exposureTime)); field("fNumber", opt(r.fNumber));
+            field("ahash", "\"" + std::to_string(r.ahash) + "\""); field("dhash", "\"" + std::to_string(r.dhash) + "\"");
+            field("phash", "\"" + std::to_string(r.phash) + "\"");
+            field("laplacian", num(r.laplacian)); field("lumaMean", num(r.lumaMean)); field("lumaStd", num(r.lumaStd));
+            field("decodeFailed", b(r.decodeFailed)); field("analysisFailed", b(r.analysisFailed));
+            field("faceCount", std::to_string(r.faceCount)); field("primaryFaceCount", std::to_string(r.primaryFaceCount));
+            for (auto [k, v] : std::vector<std::pair<const char *, double>>{
+                     {"eyesOpenWeighted", r.eyesOpenWeighted}, {"lookingStraight", r.lookingStraight}, {"mouthClosed", r.mouthClosed},
+                     {"smileScore", r.smileScore}, {"subjectSharp", r.subjectSharp}, {"subjectSharpRaw", r.subjectSharpRaw},
+                     {"salientSharp", r.salientSharp}, {"salientBackgroundSharp", r.salientBackgroundSharp},
+                     {"salientFocusRatio", r.salientFocusRatio}, {"salientCoverage", r.salientCoverage},
+                     {"saliencySharp", r.saliencySharp}, {"saliencyFocusRatio", r.saliencyFocusRatio},
+                     {"groupEyesOpenRate", r.groupEyesOpenRate}, {"colorRich", r.colorRich}, {"eyeBandMean", r.eyeBandMean},
+                     {"layerScore", r.layerScore}, {"mainEyesOpen", r.mainEyesOpen}, {"mainLooking", r.mainLooking},
+                     {"standingEyesMin", r.standingEyesMin}, {"composeScore", r.composeScore}})
+                field(k, num(v));
+            field("salientFound", b(r.salientFound)); field("missedSubjectFocus", b(r.missedSubjectFocus));
+            field("wholeFrameSoft", b(r.wholeFrameSoft)); field("saliencyFound", b(r.saliencyFound));
+            field("saliencyMissedFocus", b(r.saliencyMissedFocus)); field("focusRegion", "\"" + r.focusRegion + "\"");
+            std::string box = "["; for (size_t i = 0; i < r.salientBox.size(); ++i) box += (i ? "," : "") + std::to_string(r.salientBox[i]); field("salientBox", box + "]");
+            field("closedPrimaryCount", std::to_string(r.closedPrimaryCount)); field("layerPassed", std::to_string(r.layerPassed));
+            field("layerTotal", std::to_string(r.layerTotal)); field("standingClosedCount", std::to_string(r.standingClosedCount));
+            field("flags", list(r.flags)); field("eyeUncertain", b(r.eyeUncertain));
+            std::string layers = "["; for (size_t i = 0; i < r.layers.size(); ++i) layers += std::string(i ? "," : "") + "[\"" + r.layers[i].id + "\"," + b(r.layers[i].pass) + "," + num(r.layers[i].score) + "]"; field("layers", layers + "]");
+            std::string layout = "["; for (size_t i = 0; i < r.faceLayout.size(); ++i) layout += std::string(i ? "," : "") + "[" + num(r.faceLayout[i][0]) + "," + num(r.faceLayout[i][1]) + "," + num(r.faceLayout[i][2]) + "]"; field("faceLayout", layout + "]");
+            std::string maps = "["; for (size_t i = 0; i < r.faceMaps.size(); ++i) { const auto &m = r.faceMaps[i]; maps += std::string(i ? "," : "") + "[" + num(m.x) + "," + num(m.y) + "," + num(m.w) + "," + num(m.h) + "," + b(m.eyesClosed) + "," + b(m.lookingAway) + "," + b(m.blur) + "," + b(m.glasses) + "]"; } field("faceMaps", maps + "]");
+            std::string cards = "["; for (size_t i = 0; i < r.faceCards.size(); ++i) { const auto &c = r.faceCards[i]; cards += std::string(i ? "," : "") + "[" + num(c.eyesOpen) + "," + b(c.isMain) + "," + b(c.standing) + "," + num(c.looking) + "]"; } field("faceCards", cards + "]");
+            field("identityVec", std::to_string(r.identityVec.size()));
+            field("embedThumb", "\"" + std::to_string(r.embedThumbW) + "x" + std::to_string(r.embedThumbH) + ":" + fpk::img::sha256Hex(r.embedThumb).substr(0, 16) + "\"");
+            j += "}";
+            std::printf("%s\n", j.c_str());
+        } else if (cmd == "normcrop") {
+            const PilImage rgb = readPx(argv[2]);
+            const auto packed = rgb.packed();
+            cv::Mat mat(rgb.height(), rgb.width(), CV_8UC3, const_cast<uint8_t *>(packed.data()));
+            fpk::faces::Kps kps;
+            for (int i = 0; i < 5; ++i) kps[i] = cv::Point2f(std::stof(argv[3 + i * 2]), std::stof(argv[4 + i * 2]));
+            const cv::Mat crop = fpk::faces::normCrop(mat, kps, 112);
+            writePx(argv[13], PilImage::fromRgb(crop.data, crop.cols, crop.rows, static_cast<int>(crop.step)));
         } else if (cmd == "sourceorient") {
             std::printf("%d\n", sourceOrientation(argv[2]));
+        } else if (cmd == "edit-selftest") {
+            if (argc < 4) throw std::runtime_error("edit-selftest <inputDir> <outDir>");
+            std::printf("%s\n", fpk::edit::editSelfTest(argv[2], argv[3]).c_str());
         } else {
             std::fprintf(stderr, "unknown command %s\n", cmd.c_str());
             return 2;

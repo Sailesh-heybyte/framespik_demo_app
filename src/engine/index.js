@@ -3,13 +3,7 @@ import C3Engine from '../native/NativeC3Engine';
 import { useReceiverStore } from '../store/useReceiverStore';
 import { useEventsStore } from '../store/useEventsStore';
 import { useCullStore } from '../store/useCullStore';
-import {
-  mockCullSession,
-  mockEditPreview,
-  runMockCull,
-  runMockEdit,
-  stopMockJobs,
-} from './cullMock';
+import { engineLevel, eyesChecked } from '../cull/desktopRules';
 
 /*
  * The only door from screens to the native photo engine.
@@ -32,7 +26,14 @@ function hasNativeCull() {
 
 function applyCullSession(json) {
   const session = JSON.parse(json);
-  cull().setSession(session);
+  const { decisions, ...rest } = session;
+  cull().setSession(rest);
+  if (decisions) {
+    cull().setDecisions(decisions);
+  }
+  if (session.plan && Object.keys(session.plan).length) {
+    cull().setPlan({ ...cull().plan, ...session.plan });
+  }
   if (hasNativeCull()) {
     cull().setNativeCull(true);
   }
@@ -79,7 +80,11 @@ function handleEvent(json) {
       state.setUpload({ ...event, cloudUrl: state.upload.cloudUrl || event.cloudUrl });
       break;
     case 'cull':
-      cull().mergeSession(event);
+      if (event.images) {
+        applyCullSession(json);
+      } else {
+        cull().mergeSession(event);
+      }
       if (event.error) {
         cull().setSession({ error: event.error });
       }
@@ -197,79 +202,98 @@ export function openHotspotSettings() {
 
 export async function refreshCullSession() {
   if (!hasNativeCull()) {
-    return JSON.parse(mockCullSession());
+    return cull().session;
   }
   try {
     const json = await C3Engine.getCullSession();
     applyCullSession(json);
     return JSON.parse(json);
-  } catch {
-    cull().setNativeCull(false);
-    return cull().session;
-  }
-}
-
-export async function startCull(strictness = 'M', shootType = 'Wedding') {
-  const eventId = receiver().eventId;
-  const options = JSON.stringify({ strictness, shootType });
-  stopMockJobs();
-  if (!hasNativeCull()) {
-    runMockCull(eventId, strictness);
-    return cull().session;
-  }
-  try {
-    applyCullSession(await C3Engine.startCull(options));
-    return cull().session;
   } catch (e) {
-    cull().setNativeCull(false);
-    runMockCull(eventId, strictness);
-    cull().setSession({ error: e?.message || '' });
+    cull().setSession({ status: 'error', error: e?.message || '' });
     return cull().session;
   }
 }
 
-export async function setCullDecision(photoId, decision) {
-  const payload = JSON.stringify(decision);
-  cull().setDecision(photoId, decision);
+// The desktop's cull (fpkengine). The plan goes over the way the desktop's startCull sends it:
+// levels as strict / moderate / lenient and the closed-eyes switch resolved for the category.
+// An app without the engine shows an error, never made-up results.
+export async function startCull(plan) {
   if (!hasNativeCull()) {
+    cull().setSession({ status: 'error', error: 'Culling is not in this build of the app.' });
     return cull().session;
   }
+  const options = {
+    ...plan,
+    duplicates: engineLevel(plan.duplicates),
+    blinks: engineLevel(plan.blinks),
+    focus: engineLevel(plan.focus),
+    detectDuplicates: plan.detectDuplicates !== false,
+    detectEyes: eyesChecked(plan),
+    detectBlur: plan.detectBlur !== false,
+    detectHighlights: plan.detectHighlights === true,
+  };
+  cull().setSession({ status: 'running', error: '' });
   try {
-    applyCullSession(await C3Engine.setCullDecision(photoId, payload));
-  } catch {
+    applyCullSession(await C3Engine.startCull(JSON.stringify(options)));
+  } catch (e) {
+    cull().setSession({ status: 'error', error: e?.message || '' });
   }
   return cull().session;
 }
 
-export async function startAutoEdit(strength = 'M', scope = 'keepers') {
-  const eventId = receiver().eventId;
-  const options = JSON.stringify({ strength, scope });
-  stopMockJobs();
-  cull().setEdit({ strength, scope, error: '' });
+// The desktop's decide(): { flag, stars, bucketOverride } for one file (imageId). Saved on the phone.
+export async function setCullDecision(imageId, change) {
+  cull().decide(imageId, change);
   if (!hasNativeCull()) {
-    runMockEdit(eventId, strength, scope);
+    return cull().session;
+  }
+  try {
+    applyCullSession(await C3Engine.setCullDecision(imageId, JSON.stringify(change)));
+  } catch (e) {
+    cull().setSession({ error: e?.message || '' });
+  }
+  return cull().session;
+}
+
+export async function startAutoEdit(strength = 'M', scope = 'keepers', paths = []) {
+  cull().setEdit({ strength, scope, status: 'running', error: '' });
+  if (!hasNativeCull()) {
+    cull().setEdit({ status: 'error', error: 'Editing is not in this build of the app.' });
     return cull().edit;
   }
   try {
-    const json = await C3Engine.startAutoEdit(options);
-    cull().setEdit(JSON.parse(json));
-    cull().setNativeCull(true);
-    return cull().edit;
+    cull().setEdit(JSON.parse(await C3Engine.startAutoEdit(JSON.stringify({ strength, scope, paths }))));
   } catch (e) {
-    cull().setNativeCull(false);
-    runMockEdit(eventId, strength, scope);
-    cull().setEdit({ error: e?.message || '' });
-    return cull().edit;
+    cull().setEdit({ status: 'error', error: e?.message || '' });
   }
+  return cull().edit;
+}
+
+export function setCullResults(json) {
+  if (typeof C3Engine.setCullResults !== 'function') return Promise.resolve();
+  return C3Engine.setCullResults(json);
+}
+
+export async function listEditPresets() {
+  return JSON.parse(await C3Engine.listEditPresets());
+}
+
+export async function importEditPreset() {
+  return JSON.parse(await C3Engine.importEditPreset());
+}
+
+export async function setEditPanel(photoId, panel) {
+  return JSON.parse(await C3Engine.setEditPanel(photoId, JSON.stringify(panel)));
 }
 
 export async function getEditPreview(photoId) {
+  const none = { photoId, state: 'missing', previewPath: '' };
   if (!hasNativeCull()) {
-    return JSON.parse(mockEditPreview(photoId));
+    return none;
   }
   try {
     return JSON.parse(await C3Engine.getEditPreview(photoId));
   } catch {
-    return JSON.parse(mockEditPreview(photoId));
+    return none;
   }
 }

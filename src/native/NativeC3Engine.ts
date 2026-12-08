@@ -38,10 +38,19 @@ export interface Spec extends TurboModule {
   getCullSession(): Promise<string>;
   // Decision JSON: { starRating?: number, bucketOverride?: string }. Resolves updated session JSON.
   setCullDecision(photoId: string, decisionJson: string): Promise<string>;
-  // Auto colour for keepers. Options: { strength: 'H'|'M'|'L', scope: 'keepers'|'all' }.
+  // Auto colour. Options: { strength: 'H'|'M'|'L', scope: 'keepers'|'all', paths: string[] }.
+  // paths are the files the Cull screen's keepers (or all rows) point at.
   startAutoEdit(optionsJson: string): Promise<string>;
   // { photoId, state, previewPath } for one developed preview JPEG.
   getEditPreview(photoId: string): Promise<string>;
+  // Built-in Lightroom presets from the edit-data blob.
+  listEditPresets(): Promise<string>;
+  // Opens the Android document picker and imports one .xmp, .lrtemplate or DNG preset.
+  importEditPreset(): Promise<string>;
+  // Panel JSON for one photo (sliders). Renders a preview and writes the sidecar.
+  setEditPanel(photoId: string, panelJson: string): Promise<string>;
+  // The Cull screen's rows: { photos: [{ imageId, path, bucket, stars, flag, cullRole, burst... }] }.
+  setCullResults(json: string): Promise<void>;
   // Engine events, one JSON object each: { type: 'receiver' | 'camera' | 'receiving' | 'photo' | 'failed' | 'models' | 'people' | 'upload' | 'cull' | 'edit', ... }
   readonly onEngineEvent: CodegenTypes.EventEmitter<string>;
 }

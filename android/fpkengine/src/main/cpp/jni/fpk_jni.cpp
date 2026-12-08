@@ -3,12 +3,14 @@
 
 #include <functional>
 #include <string>
+#include <vector>
 
 #include <android/log.h>
 
-#include "cull.h"
+#include "cull_api.h"
 #include "develop.h"
 #include "diagnostics.h"
+#include "edit_api.h"
 
 namespace {
 
@@ -22,7 +24,7 @@ std::string fromJava(JNIEnv *env, jstring text) {
 }  // namespace
 
 extern "C" JNIEXPORT jstring JNICALL Java_com_framespik_c3_fpk_FpkNative_version(JNIEnv *env, jclass) {
-    return env->NewStringUTF("fpkengine 4.6 cull+edit (desktop photoCulling v5.0.3)");
+    return env->NewStringUTF("fpkengine 4.3 cull (desktop photoCulling v5.0.3)");
 }
 
 extern "C" JNIEXPORT jstring JNICALL Java_com_framespik_c3_fpk_FpkNative_imagingReport(JNIEnv *env, jclass,
@@ -43,6 +45,7 @@ jstring call(JNIEnv *env, const char *what, const std::function<std::string()> &
     try {
         return env->NewStringUTF(fn().c_str());
     } catch (const std::exception &error) {
+        // Messages name the step and file, never pixels, faces or user details.
         __android_log_print(ANDROID_LOG_WARN, "FpkEngine", "%s failed: %s", what, error.what());
         env->ThrowNew(env->FindClass("java/io/IOException"), error.what());
         return nullptr;
@@ -51,21 +54,78 @@ jstring call(JNIEnv *env, const char *what, const std::function<std::string()> &
 
 }  // namespace
 
-extern "C" JNIEXPORT jstring JNICALL Java_com_framespik_c3_fpk_FpkNative_analyzePhoto(JNIEnv *env, jclass, jstring path,
-                                                                                    jstring facesJson) {
-    const std::string file = fromJava(env, path);
-    const std::string faces = fromJava(env, facesJson);
-    return call(env, "analyze", [&] { return fpk::cull::analyzePhoto(file, faces); });
+extern "C" JNIEXPORT jstring JNICALL Java_com_framespik_c3_fpk_FpkNative_cullAnalyze(JNIEnv *env, jclass, jstring photo,
+                                                                                   jstring modelsDir, jstring record) {
+    const std::string p = fromJava(env, photo), m = fromJava(env, modelsDir), r = fromJava(env, record);
+    return call(env, "cull analyze", [&] { return fpk::cull::analyzePhoto(p, m, r); });
 }
 
-extern "C" JNIEXPORT jstring JNICALL Java_com_framespik_c3_fpk_FpkNative_judgeSession(JNIEnv *env, jclass, jstring photosJson) {
-    const std::string photos = fromJava(env, photosJson);
-    return call(env, "judge", [&] { return fpk::cull::judgeSession(photos); });
+extern "C" JNIEXPORT jstring JNICALL Java_com_framespik_c3_fpk_FpkNative_cullSession(JNIEnv *env, jclass,
+                                                                                   jobjectArray records, jstring options) {
+    std::vector<std::string> paths;
+    const jsize n = env->GetArrayLength(records);
+    for (jsize i = 0; i < n; ++i) {
+        auto item = static_cast<jstring>(env->GetObjectArrayElement(records, i));
+        paths.push_back(fromJava(env, item));
+        env->DeleteLocalRef(item);
+    }
+    const std::string o = fromJava(env, options);
+    return call(env, "cull session", [&] { return fpk::cull::cullSession(paths, o); });
 }
 
+// The PC demo app's As Shot develop, kept until stage 4.5 brings the desktop's editing.
 extern "C" JNIEXPORT jstring JNICALL Java_com_framespik_c3_fpk_FpkNative_developPhoto(JNIEnv *env, jclass, jstring path,
                                                                                     jstring outPath) {
-    const std::string file = fromJava(env, path);
-    const std::string dest = fromJava(env, outPath);
+    const std::string file = fromJava(env, path), dest = fromJava(env, outPath);
     return call(env, "develop", [&] { return fpk::edit::developPhoto(file, dest); });
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_framespik_c3_fpk_FpkNative_setEditData(JNIEnv *env, jclass, jstring path) {
+    fpk::edit::setEditDataPath(fromJava(env, path));
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_com_framespik_c3_fpk_FpkNative_editAuto(JNIEnv *env, jclass, jobjectArray photos,
+                                                                                jstring eventDir, jstring options) {
+    std::vector<std::string> paths;
+    const jsize n = env->GetArrayLength(photos);
+    for (jsize i = 0; i < n; ++i) {
+        auto item = static_cast<jstring>(env->GetObjectArrayElement(photos, i));
+        paths.push_back(fromJava(env, item));
+        env->DeleteLocalRef(item);
+    }
+    const std::string dir = fromJava(env, eventDir), opt = fromJava(env, options);
+    return call(env, "edit auto", [&] { return fpk::edit::autoEvent(paths, dir, opt); });
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_com_framespik_c3_fpk_FpkNative_editPresets(JNIEnv *env, jclass) {
+    return call(env, "edit presets", [] { return fpk::edit::listPresets(); });
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_com_framespik_c3_fpk_FpkNative_editImportPreset(JNIEnv *env, jclass, jstring path) {
+    const std::string file = fromJava(env, path);
+    return call(env, "edit import", [&] { return fpk::edit::importPreset(file); });
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_com_framespik_c3_fpk_FpkNative_editRender(JNIEnv *env, jclass, jstring photo,
+                                                                                  jstring panel, jstring outPath, jint maxEdge) {
+    const std::string file = fromJava(env, photo), values = fromJava(env, panel), dest = fromJava(env, outPath);
+    return call(env, "edit render", [&] { return fpk::edit::renderEdit(file, values, dest, maxEdge); });
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_com_framespik_c3_fpk_FpkNative_editSidecar(JNIEnv *env, jclass, jstring photo,
+                                                                                   jstring panel) {
+    const std::string file = fromJava(env, photo), values = fromJava(env, panel);
+    return call(env, "edit sidecar", [&] { return fpk::edit::sidecarText(file, values); });
+}
+
+// Release native builds define NDEBUG. The Edit screen does not call this.
+extern "C" JNIEXPORT jstring JNICALL Java_com_framespik_c3_fpk_FpkNative_editSelfTest(JNIEnv *env, jclass, jstring inputDir,
+                                                                                     jstring outDir) {
+#ifdef NDEBUG
+    env->ThrowNew(env->FindClass("java/lang/UnsupportedOperationException"), "editSelfTest is debug-only");
+    return nullptr;
+#else
+    const std::string in = fromJava(env, inputDir), out = fromJava(env, outDir);
+    return call(env, "edit self-test", [&] { return fpk::edit::editSelfTest(in, out); });
+#endif
 }

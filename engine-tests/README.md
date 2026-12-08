@@ -22,8 +22,6 @@ Test files: synthetic JPEGs covering Sony α7 IV size, all 8 orientations, progr
 sRGB- and Adobe RGB-tagged, grayscale, CMYK, XMP-only orientation and full EXIF.
 **Real RAW (ARW) files are not checked yet**: they need the test shoot (`--photos`).
 
-Stages 4.2–4.5 (eyes, bursts, stars, As Shot develop) are not in this probe. They follow the desktop rules, but they are not bit-exact: eye scores use the phone's face landmarks, bursts have no DINOv2 embedding, and RAW develop is LibRaw half-size sRGB with camera white balance rather than the desktop DCP pipeline.
-
 Not checked bit for bit, by nature:
 - `color_corr` and embedding `cosine`: numpy runs these through BLAS, whose summing order
   depends on the CPU (differences around 1e-15).
@@ -55,3 +53,32 @@ python engine-tests/check_report.py --desktop <desktop v5.0.3>/resources/django 
 ```
 
 `identical` means the phone computed exactly what the desktop computes.
+
+## Stage 4.2 and 4.3: culling
+
+The phone runs the desktop's whole cull: `_analyze_one` per photo as it arrives, the DINOv2
+scene embedding, then `finish_session` over the shoot (bursts, RAW+JPEG twins, copies,
+people, scores, stars, buckets, keep ranks). Each script runs the desktop's own Python on
+the same files and compares. Decisions must be identical; numbers agree to 1e-5.
+
+```
+export FPK_ORT_LIB=<onnxruntime 1.23.2>/capi/libonnxruntime.so.1.23.2
+python engine-tests/compare_analyze.py --desktop <django> --probe <fpk_probe> --models <desktop-models> <photos>
+python engine-tests/compare_scene.py   --desktop <django> --probe <fpk_probe> --models <desktop-models> --scene <scene-embed.fpkm> <photos>
+python engine-tests/compare_session.py --desktop <django> --probe <fpk_probe> --models <desktop-models> --scene <scene-embed.fpkm> \
+    [--shoot "Wedding;strict;strict;strict"] <photos>
+```
+
+The shoot-category tables (`fpk/culling/shoot_profiles.inc`) are generated from the
+desktop source, never edited by hand:
+`python engine-tests/gen/gen_profiles.py <django> android/fpkengine/src/main/cpp/fpk/culling/shoot_profiles.inc`
+
+The phone has no per-PC learned tuning (`personal.py`), so it always uses the desktop's
+neutral defaults, exactly as a fresh desktop install does.
+
+## Editing self-test (skeleton)
+
+`EDIT_CALLGRAPH.md` is the desktop v5.0.3 order. `fpk_probe edit-selftest <inputDir> <outDir>`
+and `FpkNative.editSelfTest` (debug builds only) write `manifest.json` and do not render.
+`golden_edit.py` writes the desktop case list the same way. `compare_device.py` prints
+`TOTAL differences: NOT RUN` until both sides have actually rendered.

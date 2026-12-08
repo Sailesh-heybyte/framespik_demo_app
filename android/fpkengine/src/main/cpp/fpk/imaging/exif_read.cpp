@@ -166,6 +166,9 @@ std::pair<Tagged, std::optional<LibrawShot>> fromLibraw(const std::string &path)
     if (!isRawPath(path)) return {{}, std::nullopt};
     LibRaw raw;
     if (raw.open_file(path.c_str()) != LIBRAW_SUCCESS) return {{}, std::nullopt};
+    // rawpy's `raw.other` unpacks the sensor data first: a cut-off file fails there,
+    // and the desktop then has no LibRaw record and no preview EXIF at all.
+    if (raw.unpack() != LIBRAW_SUCCESS) return {{}, std::nullopt};
     LibrawShot shot;
     const auto &other = raw.imgdata.other;
     if (other.timestamp > 0) {

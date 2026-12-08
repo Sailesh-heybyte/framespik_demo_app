@@ -30,7 +30,7 @@ object Engine : FtpListener {
   private const val UPLOAD_EVENT_MS = 250L
   private const val RECEIVE_THREADS = 3
   private const val SCAN_WAIT_MS = 1500L
-  private const val CULL_VERSION = "desktop-python"
+  private const val CULL_VERSION = "fpkengine-5.0.3"
 
   /** Set by the React Native module; every engine event goes out through it as JSON. */
   @Volatile var emitter: ((String) -> Unit)? = null
@@ -52,7 +52,6 @@ object Engine : FtpListener {
   // must see a finished analysis file.
   private val cullWorker = Executors.newSingleThreadExecutor()
   private val judgeLock = Any()
-  private var cullStrictness = "M"
   private val modelLock = Any()
   private val queued = ConcurrentHashMap.newKeySet<String>()
   private val cameras = ConcurrentHashMap<String, JSONObject>()
@@ -76,7 +75,6 @@ object Engine : FtpListener {
 
   fun init(context: Context) {
     if (!::appContext.isInitialized) appContext = context.applicationContext
-    DesktopPython.start(appContext)
   }
 
   val isReceiving: Boolean
@@ -211,7 +209,8 @@ object Engine : FtpListener {
         ReceiverService.update(appContext)
         if (PhotoStore.kindOf(file.name) == PhotoStore.KIND_JPEG) queueScan(photo.getString("id"))
         queueImaging(file)
-        if (PhotoStore.kindOf(file.name) == PhotoStore.KIND_RAW && !photo.has("jpegPath")) queueCull(photo.getString("id"))
+        // Each file is its own frame on the desktop (a RAW+JPEG pair becomes twins), so both are culled.
+        queueCull(photo.getString("id"))
       } catch (e: Exception) {
         Log.w(TAG, "could not add ${file.name}", e)
         emit("failed", JSONObject().put("camera", user).put("fileName", file.name).put("reason", e.message ?: ""))
@@ -360,218 +359,281 @@ object Engine : FtpListener {
   }
 
   // ---------- cull + edit (stages 4.2–4.5) ----------
+  //
+  // Culling is the desktop's photoCulling v5.0.3 in C++ (fpkengine), checked against the
+  // desktop's own Python: every file is analysed as it arrives (FpkNative.cullAnalyze), and the
+  // whole shoot is judged from those saved records (FpkNative.cullSession), as finish_session does.
+
+  private val pendingCulls = java.util.concurrent.atomic.AtomicInteger(0)
 
   private fun queueCull(photoId: String) {
     val forEvent = eventId
+    pendingCulls.incrementAndGet()
     cullWorker.execute {
-      if (forEvent == eventId) cullOne(photoId)
+      try {
+        if (forEvent == eventId) cullOne(photoId)
+      } finally {
+        // Judge once the queue is quiet: a burst of 40 frames is one judge, not 40.
+        val quiet = pendingCulls.decrementAndGet() == 0
+        if (forEvent == eventId) {
+          try {
+            if (quiet) {
+              runJudge()
+              emit("cull", cullScreen())
+            } else {
+              emit("cull", cullProgress())
+            }
+          } catch (e: Throwable) {
+            Log.w(TAG, "cull session failed", e)
+          }
+        }
+      }
     }
   }
 
+  /** The saved analysis of one received file (JPEG or RAW). */
+  private fun frameRecord(photoStore: PhotoStore, path: String): File =
+    File(File(photoStore.eventDir, "analysis"), "${File(path).name}.frame")
+
+  /** The photo's files the cull reads: its JPEG and its RAW, each a frame of its own on the desktop. */
+  private fun cullFiles(photo: JSONObject): List<String> =
+    listOf("jpegPath", "rawPath").map { photo.optString(it) }.filter { it.isNotEmpty() && File(it).isFile }
+
   /**
-   * Measures one photo (after its face scan, so the eyelids use the scan), develops an As Shot
-   * JPEG, then re-judges the shoot. A photo already measured for this scan is left as it is.
+   * Analyses each file of one photo that has no record yet, then develops the edit preview.
+   * Needs the face models; without them the photo waits and retryModels() queues it again.
    */
   private fun cullOne(photoId: String) {
     val photoStore = store ?: return
     val photo = photoStore.get(photoId) ?: return
-    val scan = photo.optString("scanState")
-    // The face scan is about to write landmarks. Wait for it, then measure with them.
-    if (scan == "queued" || scan == "scanning") return
-    val path = photo.optString("jpegPath").ifEmpty { photo.optString("rawPath") }
-    if (path.isEmpty() || !File(path).isFile) return
-    val analysis = File(photoStore.eventDir, "analysis").apply { mkdirs() }
-    val edits = File(photoStore.eventDir, "edits").apply { mkdirs() }
-    val cullFile = File(analysis, "$photoId.cull.json")
-    val editFile = File(edits, "$photoId.jpg")
-    if (photo.optString("cullVersion") == CULL_VERSION && photo.optString("cullScanState") == scan && cullFile.isFile && editFile.isFile) {
-      if (photo.optString("cullState") != "done") runJudge()
-      return
-    }
+    val files = cullFiles(photo)
+    if (files.isEmpty()) return
+    if (!ensureModels()) return
+    File(photoStore.eventDir, "analysis").mkdirs()
+    val todo = files.filter { photo.optString("cullVersion") != CULL_VERSION || !frameRecord(photoStore, it).isFile }
     try {
-      val fields = JSONObject().put("cullVersion", CULL_VERSION).put("cullScanState", scan).put("cullState", "measured")
-      if (DesktopPython.available()) {
-        cullFile.writeText(JSONObject().put("id", photoId).put("path", path).put("engine", "desktop-python").toString())
-        try {
-          val settings = JSONObject(DesktopPython.developPhoto(path, editFile.absolutePath, modelsDir(), profilesDir()))
-          File(analysis, "$photoId.edit.json").writeText(settings.toString())
-          fields.put("editPath", editFile.absolutePath)
-          fields.put("editSource", settings.optString("source"))
-          fields.put("editWhiteBalance", settings.optString("whiteBalance"))
-          fields.put("editTemperatureK", settings.optInt("temperatureK"))
-          fields.put("editExposureEv", settings.optDouble("exposureEv"))
-        } catch (e: Throwable) {
-          Log.w(TAG, "desktop develop failed for $photoId", e)
-          fields.put("editError", e.message ?: "develop failed")
-        }
-      } else {
-        val facesFile = photoStore.facesFile(photoId)
-        val faces = if (facesFile.isFile) facesFile.readText() else "{}"
-        val report = JSONObject(FpkNative.analyzePhoto(path, faces))
-        report.put("id", photoId)
-        report.put("camera", photo.optString("camera"))
-        cullFile.writeText(report.toString())
-        try {
-          val settings = JSONObject(FpkNative.developPhoto(path, editFile.absolutePath))
-          File(analysis, "$photoId.edit.json").writeText(settings.toString())
-          fields.put("editPath", editFile.absolutePath)
-          fields.put("editSource", settings.optString("source"))
-          fields.put("editWhiteBalance", settings.optString("whiteBalance"))
-          fields.put("editTemperatureK", settings.optInt("temperatureK"))
-          fields.put("editExposureEv", settings.optDouble("exposureEv"))
-        } catch (e: Throwable) {
-          Log.w(TAG, "develop failed for $photoId", e)
-          fields.put("editError", e.message ?: "develop failed")
-        }
+      todo.forEach { path ->
+        FpkNative.cullAnalyze(path, modelsDir().absolutePath, frameRecord(photoStore, path).absolutePath)
       }
-      photoStore.update(photoId, fields)?.let { emit("photo", JSONObject().put("photo", it)) }
-      runJudge()
+      if (todo.isNotEmpty()) {
+        val fields = JSONObject().put("cullVersion", CULL_VERSION).put("cullState", "measured").put("cullError", "")
+        photoStore.update(photoId, fields)?.let { emit("photo", JSONObject().put("photo", it)) }
+      }
     } catch (e: Throwable) {
       Log.w(TAG, "cull failed for $photoId", e)
       photoStore.update(photoId, JSONObject().put("cullState", "failed").put("cullError", e.message ?: "cull failed"))
         ?.let { emit("photo", JSONObject().put("photo", it)) }
+      return
     }
+    developOne(photoStore, photoId)
   }
 
-  /** Whole-shoot stars, roles and buckets. Safe to call from the cull thread and from a screen. */
-  fun runJudge(strictness: String = cullStrictness) {
-    cullStrictness = strictness
-    val level = when (strictness) {
-      "H", "strict" -> "strict"
-      "L", "lenient" -> "lenient"
-      else -> "moderate"
-    }
+  /** Arrival does not write an edit. editRender is not the desktop grade yet. */
+  private fun developOne(photoStore: PhotoStore, photoId: String) {
+  }
+
+  /** The desktop's render for the open event. [maxEdge] 0 is full size. */
+  fun renderCurrent(photoId: String, panelJson: String, maxEdge: Int): JSONObject {
+    val photoStore = store ?: return JSONObject().put("error", "no event")
+    return renderEdit(photoStore, photoId, panelJson, maxEdge)
+  }
+
+  /** The desktop's render: JPEG, panel JSON and XMP sidecar. [maxEdge] 0 is full size. */
+  fun renderEdit(photoStore: PhotoStore, photoId: String, panelJson: String, maxEdge: Int): JSONObject {
+    val photo = photoStore.get(photoId) ?: JSONObject()
+    val path = photo.optString("jpegPath").ifEmpty { photo.optString("rawPath") }
+    if (path.isEmpty()) return JSONObject().put("error", "no file")
+    val analysis = File(photoStore.eventDir, "analysis").apply { mkdirs() }
+    val editFile = File(File(photoStore.eventDir, "edits").apply { mkdirs() }, "$photoId.jpg")
+    ensureEditData()
+    val info = JSONObject(FpkNative.editRender(path, panelJson, editFile.absolutePath, maxEdge))
+    File(analysis, "$photoId.edit.json").writeText(panelJson)
+    File(analysis, "$photoId.xmp").writeText(FpkNative.editSidecar(path, panelJson))
+    val fields = JSONObject().put("editPath", editFile.absolutePath).put("editSource", info.optString("source"))
+    photoStore.update(photoId, fields)?.let { emit("photo", JSONObject().put("photo", it)) }
+    return info.put("previewPath", editFile.absolutePath)
+  }
+
+  /** The measured tables, downloaded or copied into the app folder. Not an APK asset. */
+  fun ensureEditData(): String {
+    val dest = EditDataFiles(File(baseDir(), "fpk-edit")).file()
+    FpkNative.setEditData(dest.absolutePath)
+    return dest.absolutePath
+  }
+
+  /** What the Cull screen is showing, saved for the upload. */
+  fun setCullResults(json: String) {
     val photoStore = store ?: return
-    if (DesktopPython.available() && applyDesktopSession(photoStore, level)) return
-    val analysis = File(photoStore.eventDir, "analysis")
-    val photos = photoStore.all()
-    val input = org.json.JSONArray()
-    for (i in 0 until photos.length()) {
-      val photo = photos.getJSONObject(i)
-      val file = File(analysis, "${photo.getString("id")}.cull.json")
-      if (!file.isFile) continue
-      val report = runCatching { JSONObject(file.readText()) }.getOrNull() ?: continue
-      report.put("id", photo.getString("id"))
-      report.put("camera", photo.optString("camera"))
-      val role = photo.optString("userRole")
-      if (role.isNotEmpty()) report.put("userRole", role) else report.remove("userRole")
-      val userStar = photo.optInt("userStar", 0)
-      if (userStar in 1..5) report.put("userStar", userStar) else report.remove("userStar")
-      val userBucket = photo.optString("userBucket")
-      if (userBucket.isNotEmpty()) report.put("userBucket", userBucket) else report.remove("userBucket")
-      report.put("strictness", level)
-      input.put(report)
-    }
-    if (input.length() == 0) return
-    val session = synchronized(judgeLock) { JSONObject(FpkNative.judgeSession(input.toString())) }
-    analysis.mkdirs()
-    File(analysis, "fpk-session.json").writeText(session.toString())
-    val images = session.optJSONArray("images") ?: return
-    for (i in 0 until images.length()) {
-      val image = images.getJSONObject(i)
-      val fields = JSONObject().put("cullState", "done")
-      listOf(
-        "starRating", "cullRole", "bucket", "isBurstWinner", "burstId", "burstSize", "burstIndex",
-        "stackKind", "reason", "keepRank", "basicStatus", "basicReason", "qualityScore", "flags",
-      ).forEach { key -> if (image.has(key)) fields.put(key, image.get(key)) }
-      photoStore.update(image.getString("id"), fields)?.let { emit("photo", JSONObject().put("photo", it)) }
-    }
+    File(photoStore.eventDir, "analysis").mkdirs()
+    File(photoStore.eventDir, "analysis/cull-results.json").writeText(json)
   }
 
   /**
-   * Desktop analyze_paths on every JPEG and RAW of the open event.
-   * Returns false when Python did not produce a session, so the C++ judge can run.
+   * The desktop's finish_session over every saved record: bursts, people, stars, buckets.
+   * [plan] is the Cull screen's plan (the desktop's DEFAULT_PLAN shape). Its engine part goes to
+   * the C++ engine; the rest (Auto Selection, Cull to Target) is applied on screen by the
+   * desktop's own rules, so the whole plan is kept beside the session. Null re-runs the last plan.
    */
-  private fun applyDesktopSession(photoStore: PhotoStore, level: String): Boolean {
+  fun runJudge(plan: JSONObject? = null) {
+    val photoStore = store ?: return
+    val analysis = File(photoStore.eventDir, "analysis").apply { mkdirs() }
+    val planFile = File(analysis, "cull-plan.json")
+    // Before the first cull from the screen, the desktop's DEFAULT_PLAN engine settings.
+    val usePlan = plan ?: runCatching { JSONObject(planFile.readText()) }.getOrNull()
+      ?: JSONObject().put("duplicates", "moderate").put("blinks", "moderate").put("focus", "moderate")
+        .put("detectHighlights", true)
+    if (plan != null) planFile.writeText(plan.toString())
     val photos = photoStore.all()
-    val paths = mutableListOf<String>()
-    val idByPath = HashMap<String, String>()
-    val idByName = HashMap<String, String>()
+    val records = mutableListOf<String>()
     for (i in 0 until photos.length()) {
-      val photo = photos.getJSONObject(i)
-      val id = photo.getString("id")
-      listOf("jpegPath", "rawPath").forEach { key ->
-        val path = photo.optString(key)
-        if (path.isNotEmpty() && File(path).isFile) {
-          paths += path
-          idByPath[File(path).absolutePath] = id
-          idByName[File(path).name] = id
-        }
+      cullFiles(photos.getJSONObject(i)).forEach { path ->
+        val record = frameRecord(photoStore, path)
+        if (record.isFile) records += record.absolutePath
       }
     }
-    if (paths.isEmpty()) return false
-    return try {
-      val session = synchronized(judgeLock) {
-        JSONObject(DesktopPython.analyzePaths(paths, level, modelsDir(), profilesDir(), facesByPath(photoStore).toString()))
-      }
-      val analysis = File(photoStore.eventDir, "analysis").apply { mkdirs() }
-      File(analysis, "fpk-session.json").writeText(session.toString())
-      val images = session.optJSONArray("images") ?: return false
-      for (i in 0 until images.length()) {
-        val image = images.getJSONObject(i)
-        val path = image.optString("path")
-        val id = idByPath[path].orEmpty().ifEmpty { idByPath[File(path).absolutePath].orEmpty() }
-          .ifEmpty { idByName[File(path).name].orEmpty() }
-          .ifEmpty { idByName[image.optString("fileName")].orEmpty() }
-        if (id.isEmpty()) continue
-        val fields = JSONObject().put("cullState", "done").put("cullEngine", "desktop-python")
-        listOf(
-          "starRating", "cullRole", "bucket", "isBurstWinner", "burstId", "burstSize", "burstIndex",
-          "stackKind", "reason", "keepRank", "basicStatus", "basicReason", "qualityScore", "flags",
-        ).forEach { key -> if (image.has(key)) fields.put(key, image.get(key)) }
-        photoStore.update(id, fields)?.let { emit("photo", JSONObject().put("photo", it)) }
-      }
-      true
-    } catch (e: Throwable) {
-      Log.w(TAG, "desktop cull failed, using the on-phone fallback", e)
-      false
+    if (records.isEmpty()) return
+    val options = JSONObject()
+    listOf("shootType", "duplicates", "blinks", "focus").forEach { key -> options.put(key, usePlan.optString(key)) }
+    listOf("detectDuplicates", "detectEyes", "detectBlur", "detectHighlights").forEach { key ->
+      options.put(key, usePlan.optBoolean(key, key != "detectHighlights"))
+    }
+    val session = synchronized(judgeLock) { JSONObject(FpkNative.cullSession(records.toTypedArray(), options.toString())) }
+    File(analysis, "fpk-session.json").writeText(session.toString())
+    val byPath = photoIdsByPath(photoStore)
+    val images = session.optJSONArray("images") ?: return
+    // The photo keeps the engine's own verdict for its canonical file (a RAW twin mirrors its JPEG).
+    val rowById = HashMap<String, JSONObject>()
+    for (i in 0 until images.length()) {
+      val image = images.getJSONObject(i)
+      val id = byPath[File(image.optString("path")).absolutePath] ?: continue
+      if (!rowById.containsKey(id) || image.optString("twinOf").isEmpty()) rowById[id] = image
+    }
+    rowById.forEach { (id, image) ->
+      val fields = JSONObject().put("cullState", "done").put("cullEngine", "fpkengine")
+      listOf(
+        "starRating", "cullRole", "bucket", "isBurstWinner", "burstId", "burstSize", "burstIndex",
+        "stackKind", "reason", "keepRank", "basicStatus", "basicReason", "qualityScore", "flags", "imageId",
+      ).forEach { key -> if (image.has(key)) fields.put(key, image.get(key)) }
+      photoStore.update(id, fields)?.let { emit("photo", JSONObject().put("photo", it)) }
     }
   }
 
-  private fun facesByPath(photoStore: PhotoStore): JSONObject {
-    val map = JSONObject()
+  private fun photoIdsByPath(photoStore: PhotoStore): Map<String, String> {
+    val map = HashMap<String, String>()
     val photos = photoStore.all()
     for (i in 0 until photos.length()) {
       val photo = photos.getJSONObject(i)
-      val faces = photoStore.facesFile(photo.getString("id"))
-      if (!faces.isFile) continue
-      listOf("jpegPath", "rawPath").forEach { key ->
-        val path = photo.optString(key)
-        if (path.isNotEmpty()) {
-          map.put(path, faces.absolutePath)
-          map.put(File(path).name, faces.absolutePath)
-        }
-      }
+      cullFiles(photo).forEach { map[File(it).absolutePath] = photo.getString("id") }
     }
     return map
   }
 
-  private fun modelsDir(): File = File(baseDir(), "models").apply { mkdirs() }
-
-  private fun profilesDir(): File = File(baseDir(), "camera-profiles").apply { mkdirs() }
-
-  /** The photographer's choice. Empty role returns the photo to the engine's judgement. */
-  fun setCullDecision(photoId: String, role: String, star: Int = 0, bucket: String = ""): JSONObject {
-    require(role.isEmpty() || role == "Best" || role == "Review" || role == "Rejected") { "Unknown cull choice" }
-    val photoStore = store ?: throw IllegalStateException("No event is open")
-    val patch = JSONObject()
-    if (role.isEmpty() && star !in 1..5 && bucket.isEmpty()) {
-      patch.put("userRole", "")
-      patch.put("userStar", 0)
-      patch.put("userBucket", "")
-    } else {
-      if (role.isNotEmpty()) patch.put("userRole", role)
-      if (star in 1..5) patch.put("userStar", star)
-      if (bucket.isNotEmpty()) patch.put("userBucket", bucket)
+  /**
+   * What the Cull screen shows: the engine's rows exactly as the desktop gets them (one per file,
+   * keyed by imageId), each with its photo, thumbnail and edit; the plan; the photographer's
+   * decisions; and how far the per-photo analysis has got.
+   */
+  fun cullScreen(): JSONObject {
+    val photoStore = store ?: return JSONObject().put("status", "idle").put("images", org.json.JSONArray())
+    val analysis = File(photoStore.eventDir, "analysis")
+    val photos = photoStore.all()
+    var total = 0
+    var processed = 0
+    val photoById = HashMap<String, JSONObject>()
+    for (i in 0 until photos.length()) {
+      val photo = photos.getJSONObject(i)
+      photoById[photo.getString("id")] = photo
+      cullFiles(photo).forEach { path ->
+        total += 1
+        if (photo.optString("cullVersion") == CULL_VERSION && frameRecord(photoStore, path).isFile) processed += 1
+      }
     }
-    photoStore.update(photoId, patch) ?: throw IllegalArgumentException("No such photo")
-    runJudge()
-    return photoStore.get(photoId) ?: throw IllegalArgumentException("No such photo")
+    val session = runCatching { JSONObject(File(analysis, "fpk-session.json").readText()) }.getOrNull()
+    val byPath = photoIdsByPath(photoStore)
+    val images = org.json.JSONArray()
+    session?.optJSONArray("images")?.let { rows ->
+      for (i in 0 until rows.length()) {
+        val row = rows.getJSONObject(i)
+        val id = byPath[File(row.optString("path")).absolutePath] ?: continue
+        val photo = photoById[id] ?: continue
+        row.put("photoId", id)
+        row.put("thumbPath", photo.optString("thumbPath").ifEmpty { photo.optString("jpegPath") })
+        row.put("editPath", photo.optString("editPath"))
+        images.put(row)
+      }
+    }
+    val running = pendingCulls.get() > 0 || processed < total
+    val status = when {
+      total == 0 -> "idle"
+      running -> "running"
+      session != null -> "done"
+      else -> "idle"
+    }
+    return JSONObject()
+      .put("sessionId", eventId)
+      .put("status", status)
+      .put("processed", processed)
+      .put("total", total)
+      .put("percent", if (total > 0) processed * 100 / total else 0)
+      .put("plan", runCatching { JSONObject(File(analysis, "cull-plan.json").readText()) }.getOrNull() ?: JSONObject())
+      .put("decisions", readDecisions(photoStore))
+      .put("summary", session?.let { summaryOf(it) } ?: JSONObject())
+      .put("images", images)
   }
 
-  /** Written by the Edit screen after As Shot develop, so the preview and the upload see the file. */
+  /** How far the per-photo analysis has got, without the rows (sent after every photo). */
+  private fun cullProgress(): JSONObject {
+    val photoStore = store ?: return JSONObject().put("status", "idle")
+    val photos = photoStore.all()
+    var total = 0
+    var processed = 0
+    for (i in 0 until photos.length()) {
+      val photo = photos.getJSONObject(i)
+      cullFiles(photo).forEach { path ->
+        total += 1
+        if (photo.optString("cullVersion") == CULL_VERSION && frameRecord(photoStore, path).isFile) processed += 1
+      }
+    }
+    return JSONObject()
+      .put("status", if (total == 0) "idle" else "running")
+      .put("processed", processed)
+      .put("total", total)
+      .put("percent", if (total > 0) processed * 100 / total else 0)
+  }
+
+  private fun summaryOf(session: JSONObject): JSONObject = JSONObject()
+    .put("imageCount", session.optInt("imageCount"))
+    .put("stackCount", session.optInt("stackCount"))
+    .put("rawTwinCount", session.optInt("rawTwinCount"))
+    .put("people", session.optJSONArray("people") ?: org.json.JSONArray())
+
+  private fun decisionsFile(photoStore: PhotoStore) = File(File(photoStore.eventDir, "analysis"), "cull-decisions.json")
+
+  private fun readDecisions(photoStore: PhotoStore): JSONObject =
+    runCatching { JSONObject(decisionsFile(photoStore).readText()) }.getOrNull() ?: JSONObject()
+
+  /**
+   * The photographer's choice for one file (the desktop's decision: flag "pick", stars 0-5,
+   * bucketOverride). An empty decision is removed, as on the desktop.
+   */
+  @Synchronized
+  fun setCullDecision(imageId: String, change: JSONObject): JSONObject {
+    val photoStore = store ?: throw IllegalStateException("No event is open")
+    val all = readDecisions(photoStore)
+    val merged = all.optJSONObject(imageId) ?: JSONObject()
+    change.keys().forEach { key -> merged.put(key, change.get(key)) }
+    val empty = merged.optString("flag").isEmpty() && merged.optInt("stars", 0) == 0 && !merged.has("bucketOverride")
+    if (empty) all.remove(imageId) else all.put(imageId, merged)
+    File(photoStore.eventDir, "analysis").mkdirs()
+    decisionsFile(photoStore).writeText(all.toString())
+    return all
+  }
+
+  private fun modelsDir(): File = File(baseDir(), "models").apply { mkdirs() }
+
+  /** Written when a panel has been rendered, so the preview and the upload see the file. */
   fun recordEdit(photoId: String, editPath: String, settings: JSONObject? = null) {
-    val fields = JSONObject().put("editPath", editPath).put("editWhiteBalance", "asShot")
+    val fields = JSONObject().put("editPath", editPath)
     settings?.let {
       if (it.has("source")) fields.put("editSource", it.getString("source"))
       if (it.has("temperatureK") && !it.isNull("temperatureK")) fields.put("editTemperatureK", it.get("temperatureK"))
@@ -742,6 +804,23 @@ object Engine : FtpListener {
     else -> !photo.has("jpegPath")
   }
 
+  /** The Cull screen's row for this photo (shown bucket, your stars, pick), when one was saved. */
+  private fun cullResultFor(photo: JSONObject): JSONObject? {
+    val photoStore = store ?: return null
+    val file = File(photoStore.eventDir, "analysis/cull-results.json")
+    if (!file.isFile) return null
+    val rows = runCatching { JSONObject(file.readText()).optJSONArray("photos") }.getOrNull() ?: return null
+    val paths = listOf(photo.optString("jpegPath"), photo.optString("rawPath")).filter { it.isNotEmpty() }
+    val id = photo.optString("id")
+    for (i in 0 until rows.length()) {
+      val row = rows.getJSONObject(i)
+      val path = row.optString("path")
+      if (path.isNotEmpty() && path in paths) return row
+      if (row.optString("photoId") == id || row.optString("imageId") == id) return row
+    }
+    return null
+  }
+
   /** JPEG, RAW, face crops, the cull and the edit, then scan.json last. */
   private fun uploadPhoto(job: Uploader, photoStore: PhotoStore, photo: JSONObject) {
     val id = photo.getString("id")
@@ -751,7 +830,14 @@ object Engine : FtpListener {
       "id", "camera", "stem", "receivedAt", "jpegBytes", "rawBytes", "rawExt", "scanState", "faceCount",
       "personIds", "scanMs", "scanTiming", "scanError", "starRating", "cullRole", "bucket", "isBurstWinner",
       "reason", "keepRank", "basicStatus", "userRole", "editSource", "editWhiteBalance", "editTemperatureK", "editExposureEv",
+      "flag", "stars", "burstId", "burstIndex", "burstSize",
     ).forEach { key -> if (photo.has(key)) record.put(key, photo.get(key)) }
+    cullResultFor(photo)?.let { row ->
+      listOf("bucket", "stars", "flag", "cullRole", "burstId", "burstIndex", "burstSize", "isBurstWinner").forEach { key ->
+        if (row.has(key)) record.put(key, row.get(key))
+      }
+      if (row.has("stars")) record.put("starRating", row.get("stars"))
+    }
     photo.optString("jpegPath").takeIf { it.isNotEmpty() }?.let { File(it) }?.takeIf { it.isFile }?.let { file ->
       job.putFile("$dir/${file.name}", file)
       sentBytes += file.length()
@@ -780,15 +866,8 @@ object Engine : FtpListener {
       job.putFile("$dir/cull.json", file)
       sentBytes += file.length()
     }
-    File(analysis, "$id.edit.json").takeIf { it.isFile }?.let { file ->
-      job.putFile("$dir/edit.json", file)
-      sentBytes += file.length()
-    }
-    photo.optString("editPath").takeIf { it.isNotEmpty() }?.let { File(it) }?.takeIf { it.isFile }?.let { file ->
-      job.putFile("$dir/edit.jpg", file)
-      sentBytes += file.length()
-      record.put("editName", "edit.jpg")
-    }
+    // editRender is not the desktop grade yet, so no edit JSON, XMP, or JPEG is sent.
+    record.put("edits", "not available")
     scan.put("photo", record)
     job.putJson("$dir/scan.json", scan)
   }

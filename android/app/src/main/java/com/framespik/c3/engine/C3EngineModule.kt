@@ -1,11 +1,13 @@
 package com.framespik.c3.engine
 
+import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Intent
 import android.os.Build
 import android.os.StatFs
 import android.provider.Settings
+import com.facebook.react.bridge.ActivityEventListener
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
@@ -19,13 +21,15 @@ import java.util.concurrent.Executors
  * The native photo engine, seen from JavaScript (src/native/NativeC3Engine.ts).
  * Thin: every call goes to Engine; engine events come back through onEngineEvent as JSON.
  */
-class C3EngineModule(reactContext: ReactApplicationContext) : NativeC3EngineSpec(reactContext) {
+class C3EngineModule(reactContext: ReactApplicationContext) : NativeC3EngineSpec(reactContext), ActivityEventListener {
 
   private val cullJobs = Executors.newSingleThreadExecutor()
+  private var importPromise: Promise? = null
 
   init {
     Engine.init(reactContext)
     Engine.emitter = { json -> emitOnEngineEvent(json) }
+    reactContext.addActivityEventListener(this)
   }
 
   override fun getName(): String = NAME
@@ -104,12 +108,12 @@ class C3EngineModule(reactContext: ReactApplicationContext) : NativeC3EngineSpec
     Engine.retryModels()
   }
 
+  /** Options: the Cull screen's plan (desktop DEFAULT_PLAN shape, levels already strict / moderate / lenient). */
   override fun startCull(optionsJson: String, promise: Promise) {
     cullJobs.execute {
       try {
-        val strictness = JSONObject(optionsJson).optString("strictness", "M")
-        Engine.runJudge(strictness)
-        val session = uiCullSession(strictness)
+        Engine.runJudge(JSONObject(optionsJson))
+        val session = Engine.cullScreen()
         emitOnEngineEvent(
           JSONObject(session.toString())
             .put("type", "cull")
@@ -125,25 +129,17 @@ class C3EngineModule(reactContext: ReactApplicationContext) : NativeC3EngineSpec
 
   override fun getCullSession(promise: Promise) {
     try {
-      promise.resolve(uiCullSession().toString())
+      promise.resolve(Engine.cullScreen().toString())
     } catch (e: Exception) {
       promise.reject("cull_session_failed", e.message ?: "Could not read cull session", e)
     }
   }
 
+  /** [photoId] is the row's imageId (one per file, as on the desktop). Decision: { flag?, stars?, bucketOverride? }. */
   override fun setCullDecision(photoId: String, decisionJson: String, promise: Promise) {
     try {
-      val decision = JSONObject(decisionJson)
-      val bucket = if (decision.has("bucketOverride")) decision.getString("bucketOverride") else ""
-      val star = if (decision.has("starRating")) decision.getInt("starRating") else 0
-      val role = when {
-        bucket == "highlight" || bucket == "selected" || star >= 5 -> "Best"
-        bucket == "blurry" || bucket == "closedEyes" || star == 1 -> "Rejected"
-        bucket.isNotEmpty() || star in 2..4 -> "Review"
-        else -> ""
-      }
-      Engine.setCullDecision(photoId, role, star, bucket)
-      promise.resolve(uiCullSession().toString())
+      Engine.setCullDecision(photoId, JSONObject(decisionJson))
+      promise.resolve(Engine.cullScreen().toString())
     } catch (e: Exception) {
       promise.reject("cull_decision_failed", e.message ?: "Could not save decision", e)
     }
@@ -155,38 +151,47 @@ class C3EngineModule(reactContext: ReactApplicationContext) : NativeC3EngineSpec
         val options = JSONObject(optionsJson)
         val scope = options.optString("scope", "keepers")
         val strength = options.optString("strength", "M")
+        val asked = options.optJSONArray("paths")
         val state = Engine.eventState(currentEventId())
         val photos = state.optJSONArray("photos") ?: JSONArray()
-        val previews = JSONObject()
-        var processed = 0
-        var total = 0
+        val paths = ArrayList<String>()
+        val idForPath = HashMap<String, String>()
         for (i in 0 until photos.length()) {
           val photo = photos.getJSONObject(i)
-          val role = photo.optString("cullRole")
-          val keep = role == "Best" || photo.optInt("starRating") >= 4
-          if (scope == "keepers" && !keep) continue
-          total += 1
-          val id = photo.getString("id")
-          var editPath = photo.optString("editPath")
-          var settings: JSONObject? = null
-          if (editPath.isEmpty() || !File(editPath).isFile) {
-            val source = photo.optString("jpegPath").ifEmpty { photo.optString("rawPath") }
-            if (source.isNotEmpty()) {
-              val out = File(File(eventDir(), "edits").apply { mkdirs() }, "$id.jpg")
-              try {
-                val written = JSONObject(FpkNative.developPhoto(source, out.absolutePath))
-                settings = written
-                File(File(eventDir(), "analysis").apply { mkdirs() }, "$id.edit.json").writeText(written.toString())
-                editPath = out.absolutePath
-              } catch (_: Throwable) {
-              }
-            }
-          }
-          if (editPath.isNotEmpty() && File(editPath).isFile) {
-            Engine.recordEdit(id, editPath, settings)
-            previews.put(id, editPath)
+          val source = photo.optString("jpegPath").ifEmpty { photo.optString("rawPath") }
+          if (source.isEmpty()) continue
+          idForPath[source] = photo.getString("id")
+          val wanted = asked == null || (0 until asked.length()).any { asked.getString(it) == source }
+          if (wanted) paths.add(source)
+        }
+        Engine.ensureEditData()
+        val panels = JSONArray(FpkNative.editAuto(paths.toTypedArray(), eventDir().absolutePath, optionsJson))
+        val previews = JSONObject()
+        var processed = 0
+        for (i in 0 until panels.length()) {
+          val row = panels.getJSONObject(i)
+          val path = row.optString("path")
+          val id = idForPath[path] ?: continue
+          val panel = row.optJSONObject("values") ?: JSONObject()
+          if (!panel.has("strength")) panel.put("strength", 100)
+          val info = Engine.renderCurrent(id, panel.toString(), 2048)
+          val preview = info.optString("previewPath")
+          if (preview.isNotEmpty()) {
+            previews.put(id, preview)
             processed += 1
           }
+          emitOnEngineEvent(
+            JSONObject()
+              .put("type", "edit")
+              .put("eventId", currentEventId())
+              .put("photoId", id)
+              .put("previewPath", preview)
+              .put("percent", ((i + 1) * 100) / panels.length().coerceAtLeast(1))
+              .put("processed", processed)
+              .put("total", panels.length())
+              .put("status", "running")
+              .toString(),
+          )
         }
         val payload = JSONObject()
           .put("status", "done")
@@ -194,18 +199,87 @@ class C3EngineModule(reactContext: ReactApplicationContext) : NativeC3EngineSpec
           .put("scope", scope)
           .put("percent", 100)
           .put("processed", processed)
-          .put("total", total)
+          .put("total", paths.size)
           .put("previews", previews)
-        emitOnEngineEvent(
-          JSONObject(payload.toString())
-            .put("type", "edit")
-            .put("eventId", currentEventId())
-            .toString(),
-        )
+        emitOnEngineEvent(JSONObject(payload.toString()).put("type", "edit").put("eventId", currentEventId()).toString())
         promise.resolve(payload.toString())
       } catch (e: Exception) {
         promise.reject("edit_failed", e.message ?: "Auto edit failed", e)
       }
+    }
+  }
+
+  override fun listEditPresets(promise: Promise) {
+    cullJobs.execute {
+      try {
+        Engine.ensureEditData()
+        promise.resolve(FpkNative.editPresets())
+      } catch (e: Exception) {
+        promise.reject("presets_failed", e.message ?: "Could not read presets", e)
+      }
+    }
+  }
+
+  override fun importEditPreset(promise: Promise) {
+    val activity = reactApplicationContext.currentActivity
+    if (activity == null) {
+      promise.reject("import_failed", "Open the app to import a preset")
+      return
+    }
+    importPromise = promise
+    val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+    try {
+      activity.startActivityForResult(intent, IMPORT_PRESET)
+    } catch (e: ActivityNotFoundException) {
+      importPromise = null
+      promise.reject("import_failed", "No file picker on this phone", e)
+    }
+  }
+
+  override fun onActivityResult(activity: Activity, requestCode: Int, resultCode: Int, data: Intent?) {
+    if (requestCode != IMPORT_PRESET) return
+    val promise = importPromise
+    importPromise = null
+    if (promise == null) return
+    val uri = data?.data
+    if (resultCode != Activity.RESULT_OK || uri == null) {
+      promise.reject("import_cancelled", "Import cancelled")
+      return
+    }
+    cullJobs.execute {
+      try {
+        val name = uri.lastPathSegment?.substringAfterLast('/') ?: "preset.xmp"
+        val dest = File(reactApplicationContext.cacheDir, name.substringAfterLast(':'))
+        reactApplicationContext.contentResolver.openInputStream(uri).use { input ->
+          if (input == null) throw java.io.IOException("empty preset")
+          dest.outputStream().use { input.copyTo(it) }
+        }
+        Engine.ensureEditData()
+        promise.resolve(FpkNative.editImportPreset(dest.absolutePath))
+      } catch (e: Exception) {
+        promise.reject("import_failed", e.message ?: "Could not import preset", e)
+      }
+    }
+  }
+
+  override fun onNewIntent(intent: Intent) {}
+
+  override fun setEditPanel(photoId: String, panelJson: String, promise: Promise) {
+    cullJobs.execute {
+      try {
+        promise.resolve(Engine.renderCurrent(photoId, panelJson, 2048).toString())
+      } catch (e: Exception) {
+        promise.reject("edit_failed", e.message ?: "Could not render", e)
+      }
+    }
+  }
+
+  override fun setCullResults(json: String, promise: Promise) {
+    try {
+      Engine.setCullResults(json)
+      promise.resolve(null)
+    } catch (e: Exception) {
+      promise.reject("cull_results_failed", e.message ?: "Could not save cull results", e)
     }
   }
 
@@ -260,66 +334,9 @@ class C3EngineModule(reactContext: ReactApplicationContext) : NativeC3EngineSpec
     return File(base, "events/${currentEventId()}")
   }
 
-  private fun uiCullSession(strictness: String = "M"): JSONObject {
-    val raw = runCatching { JSONObject(Engine.cullSession()) }.getOrElse { JSONObject().put("images", JSONArray()) }
-    val imagesIn = raw.optJSONArray("images") ?: JSONArray()
-    val state = runCatching { Engine.eventState(currentEventId()) }.getOrNull()
-    val photos = state?.optJSONArray("photos") ?: JSONArray()
-    val byId = HashMap<String, JSONObject>()
-    for (i in 0 until photos.length()) {
-      val photo = photos.getJSONObject(i)
-      byId[photo.getString("id")] = photo
-    }
-    val images = JSONArray()
-    if (photos.length() > 0) {
-      for (i in 0 until photos.length()) {
-        val photo = photos.getJSONObject(i)
-        if (photo.optString("cullState") != "done" && !photo.has("starRating")) continue
-        images.put(uiImageRow(photo))
-      }
-    }
-    if (images.length() == 0) {
-      for (i in 0 until imagesIn.length()) {
-        val row = imagesIn.getJSONObject(i)
-        val id = row.optString("id").ifEmpty { row.optString("imageId") }
-        images.put(uiImageRow(byId[id], row))
-      }
-    }
-    val status = if (images.length() == 0) "idle" else "done"
-    return JSONObject()
-      .put("sessionId", currentEventId())
-      .put("status", status)
-      .put("percent", if (status == "done") 100 else 0)
-      .put("processed", images.length())
-      .put("total", images.length())
-      .put("strictness", strictness)
-      .put("images", images)
-      .put("roles", raw.optJSONObject("roles") ?: JSONObject())
-  }
-
-  private fun uiImageRow(photo: JSONObject?, sessionRow: JSONObject? = null): JSONObject {
-    val id = photo?.optString("id")?.ifEmpty { null }
-      ?: sessionRow?.optString("id")?.ifEmpty { null }
-      ?: sessionRow?.optString("imageId")
-      ?: ""
-    return JSONObject()
-      .put("photoId", id)
-      .put("id", id)
-      .put("imageId", id)
-      .put("starRating", photo?.optInt("starRating") ?: sessionRow?.optInt("starRating") ?: 0)
-      .put("bucket", photo?.optString("bucket")?.ifEmpty { null } ?: sessionRow?.optString("bucket") ?: "maybe")
-      .put("cullRole", photo?.optString("cullRole")?.ifEmpty { null } ?: sessionRow?.optString("cullRole") ?: "Review")
-      .put("isBurstWinner", photo?.optBoolean("isBurstWinner") ?: sessionRow?.optBoolean("isBurstWinner") ?: true)
-      .put("burstId", photo?.optString("burstId") ?: sessionRow?.optString("burstId") ?: "")
-      .put("burstSize", photo?.optInt("burstSize") ?: sessionRow?.optInt("burstSize") ?: 1)
-      .put("reason", photo?.optString("reason") ?: sessionRow?.optString("reason") ?: "")
-      .put("flags", photo?.optJSONArray("flags") ?: sessionRow?.optJSONArray("flags") ?: JSONArray())
-      .put("thumbPath", photo?.optString("thumbPath") ?: photo?.optString("jpegPath") ?: "")
-      .put("editPath", photo?.optString("editPath") ?: "")
-  }
-
   companion object {
     const val NAME = "C3Engine"
     const val VERSION = "0.5.0"
+    const val IMPORT_PRESET = 44045
   }
 }

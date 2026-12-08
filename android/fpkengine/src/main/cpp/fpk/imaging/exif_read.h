@@ -31,7 +31,7 @@ struct ExifFields {
 ExifFields readExif(const std::string &path);
 
 // _light_source_kelvin: Kelvin for the EXIF LightSource, 5500 (Daylight) when unknown.
-// A RAW's As Shot channel multipliers are read in editing/develop.cpp (stage 4.5).
+// A RAW's exact As Shot pair comes from camera_raw (stage 4.5).
 int lightSourceKelvin(const std::string &path);
 
 // scan.file_name_index: the last run of digits in the file stem, or nullopt.

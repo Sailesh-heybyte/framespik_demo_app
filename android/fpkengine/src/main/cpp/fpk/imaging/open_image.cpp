@@ -3,7 +3,6 @@
 #include <stdexcept>
 
 #include "color.h"
-#include "develop.h"
 #include "jpeg_file.h"
 #include "raw_file.h"
 #include "tiff_tags.h"
@@ -57,11 +56,9 @@ PilImage rawRgb(const std::string &path, std::optional<int> maxEdge) {
     if (!preview && found.bitmap) {
         image = std::move(*found.bitmap);
     } else if (!preview) {
-        // No embedded preview: develop the sensor at half size with the camera's As Shot
-        // white balance (stage 4.5). user_flip stays off so the TIFF orientation below
-        // is applied once. A RAW that does have a preview still uses that preview, so the
-        // stage 4.1 imaging checks are unchanged.
-        image = fpk::edit::halfDevelopRgb(path, maxEdge, false);
+        // The desktop develops the sensor data here (_half_develop). Porting that is part of
+        // stage 4.5 (camera_raw); until then such a RAW is reported as unreadable.
+        throw std::runtime_error("no preview in RAW (sensor development not ported yet): " + path);
     } else {
         info = readJpegInfo(preview->data(), preview->size());
     }

@@ -103,7 +103,7 @@
       <div class="grid">${photos.map((photo, i) => `
         <div class="tile" data-i="${i}">
           ${photo.jpegUrl ? `<img loading="lazy" src="${esc(photo.jpegUrl)}" alt="">` : ''}
-          ${photo.isComplete ? `<span class="badge">${photo.starRating ? `${photo.starRating}★ · ` : ''}${plural(photo.faces.length, 'face', 'faces')}</span>` : ''}
+          ${photo.isComplete ? `<span class="badge">${photo.flag === 'pick' ? 'Pick · ' : ''}${photo.starRating ? `${photo.starRating}★ · ` : ''}${photo.bucket ? `${esc(photo.bucket)} · ` : ''}${plural(photo.faces.length, 'face', 'faces')}</span>` : ''}
           <span class="kind">${photo.rawName ? 'RAW+JPG' : 'JPG'}</span>
         </div>`).join('')}</div>`;
     app.querySelectorAll('.tile').forEach(tile => tile.addEventListener('click', () => openPhoto(Number(tile.dataset.i))));
@@ -123,8 +123,8 @@
           return `<div class="box ${n === selected ? 'on' : ''}" data-n="${n}" style="left:${(x1 / w) * 100}%;top:${(y1 / h) * 100}%;width:${((x2 - x1) / w) * 100}%;height:${((y2 - y1) / h) * 100}%"><span>${n + 1}</span></div>`;
         }).join('')}
       </div>
-      ${photo.cullRole ? `<p class="sub">${photo.starRating || '–'} stars · ${esc(photo.cullRole)} · ${esc(photo.bucket || '–')}${photo.cullReason ? ` · ${esc(photo.cullReason)}` : ''}</p>` : ''}
-      ${photo.editUrl ? `<div class="title">As Shot edit <span class="sub">separate from the camera JPEG, so face boxes stay on the original</span></div>
+      ${photo.cullRole || photo.flag || photo.bucket ? `<p class="sub">${photo.flag === 'pick' ? 'Pick · ' : ''}${photo.starRating || '–'} stars · ${esc(photo.cullRole || '–')} · ${esc(photo.bucket || '–')}${photo.isBurstWinner ? ' · burst pick' : ''}${photo.burstSize > 1 ? ` · burst ${esc(String(photo.burstIndex ?? ''))}/${esc(String(photo.burstSize))}` : ''}${photo.cullReason ? ` · ${esc(photo.cullReason)}` : ''}</p>` : ''}
+      ${photo.editUrl ? `<div class="title">Edited <span class="sub">the developed JPEG${photo.xmpUrl ? ` · <a href="${esc(photo.xmpUrl)}">XMP sidecar</a>` : ''}. Face boxes stay on the camera JPEG.</span></div>
       <div class="frame"><img src="${esc(photo.editUrl)}" alt=""></div>` : ''}
       ${face ? `<div class="facedata">
         ${face.cropUrl ? `<img src="${esc(face.cropUrl)}" alt="">` : ''}

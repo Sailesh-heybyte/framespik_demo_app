@@ -6,24 +6,16 @@ import AppText from '../../components/AppText';
 import Button from '../../components/Button';
 import Card from '../../components/Card';
 import PressableScale from '../../components/PressableScale';
-import { KEEP_BUCKETS } from '../../cull/constants';
+import { useCullRows } from '../../cull/useCullRows';
 import { useCullStore } from '../../store/useCullStore';
 import { useReceiverStore } from '../../store/useReceiverStore';
 import { t } from '../../i18n';
 import { colors, radius, space } from '../../styles/tokens';
 
-function keeperCount(session, decisions) {
-  return (session.images || []).filter(row => {
-    const override = decisions[row.photoId]?.bucketOverride;
-    const bucket = override || row.bucket;
-    return KEEP_BUCKETS.has(bucket);
-  }).length;
-}
-
 export default function CullCard({ navigation }) {
   const total = useReceiverStore(state => state.photoOrder.length);
   const session = useCullStore(state => state.session);
-  const decisions = useCullStore(state => state.decisions);
+  const { keepers: keeperRows } = useCullRows();
   const edit = useCullStore(state => state.edit);
 
   if (!total) {
@@ -32,7 +24,7 @@ export default function CullCard({ navigation }) {
 
   const isRunning = session.status === 'running';
   const isDone = session.status === 'done';
-  const keepers = isDone ? keeperCount(session, decisions) : 0;
+  const keepers = isDone ? keeperRows.length : 0;
   const editDone = edit.status === 'done';
 
   return (
@@ -114,4 +106,4 @@ const styles = StyleSheet.create({
   summary: { gap: space.s4 },
   actions: { flexDirection: 'row', alignItems: 'center', gap: space.s12 },
   editLink: { flexDirection: 'row', alignItems: 'center', gap: space.s6, paddingHorizontal: space.s8, paddingVertical: space.s8 },
-});
+});

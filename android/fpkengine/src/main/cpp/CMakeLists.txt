@@ -130,12 +130,20 @@ add_library(fpk_pillow STATIC
 target_include_directories(fpk_pillow PUBLIC third_party/pillow)
 
 # ---- the engine ----
-file(GLOB FPK_SOURCES CONFIGURE_DEPENDS fpk/imaging/*.cpp fpk/culling/*.cpp fpk/editing/*.cpp)
+file(GLOB FPK_SOURCES CONFIGURE_DEPENDS
+    fpk/imaging/*.cpp fpk/models/*.cpp fpk/faces/*.cpp fpk/culling/*.cpp
+    fpk/editing/*.cpp fpk/editing/camera_raw/*.cpp)
 add_library(fpk_core STATIC ${FPK_SOURCES})
-target_include_directories(fpk_core PUBLIC fpk fpk/imaging fpk/culling fpk/editing)
+target_include_directories(fpk_core PUBLIC fpk fpk/imaging fpk/models fpk/faces fpk/culling fpk/editing
+    fpk/editing/camera_raw
+    # ONNX Runtime 1.22 C API header (MIT); the library itself is the app's onnxruntime-android.
+    third_party/onnxruntime
+    third_party/pocketfft)
 # Our own libjpeg-turbo first, so OpenCV's copy never answers a jpeg_* call of ours.
 target_link_libraries(fpk_core PUBLIC fpk_pillow fpk_libraw fpk_jpeg fpk_lcms2 ${FPK_OPENCV})
 add_dependencies(fpk_core jpeg_build)
+# ONNX Runtime is opened at run time (dlopen), so the engine never bundles a second copy.
+target_link_libraries(fpk_core PUBLIC ${CMAKE_DL_LIBS})
 
 if(ANDROID)
     add_library(fpkengine SHARED jni/fpk_jni.cpp)

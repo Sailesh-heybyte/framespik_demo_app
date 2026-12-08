@@ -82,11 +82,11 @@ std::string settingsJson(const std::string &source, int width, int height, doubl
     std::ostringstream json;
     json << "{\"stage\":\"4.5\",\"source\":\"" << source << "\",\"whiteBalance\":\"asShot\"";
     json << ",\"temperatureK\":" << kelvin;
-    json << ",\"exposureEv\":" << fpk::cull::num(exposureEv);
+    json << ",\"exposureEv\":" << fpk::editjson::num(exposureEv);
     json << ",\"width\":" << width << ",\"height\":" << height;
     if (neutral.ok) {
-        json << ",\"asShotNeutral\":[" << fpk::cull::num(neutral.r) << "," << fpk::cull::num(neutral.g) << ","
-             << fpk::cull::num(neutral.b) << "]";
+        json << ",\"asShotNeutral\":[" << fpk::editjson::num(neutral.r) << "," << fpk::editjson::num(neutral.g) << ","
+             << fpk::editjson::num(neutral.b) << "]";
     } else {
         json << ",\"asShotNeutral\":null";
     }

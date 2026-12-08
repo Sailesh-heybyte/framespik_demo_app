@@ -50,6 +50,9 @@ function contentTypeOf(path) {
   if (lower.endsWith('.json')) {
     return 'application/json';
   }
+  if (lower.endsWith('.xmp')) {
+    return 'application/rdf+xml';
+  }
   return 'application/octet-stream';
 }
 
@@ -223,12 +226,17 @@ export async function readEvent(eventId) {
       jpegUrl: record.jpegName ? photo.files[record.jpegName]?.url || '' : '',
       rawName: record.rawName || '',
       receivedAt: record.receivedAt || 0,
-      starRating: record.starRating ?? null,
+      starRating: record.stars ?? record.starRating ?? null,
+      flag: record.flag || '',
       cullRole: record.cullRole || '',
       bucket: record.bucket || '',
       cullReason: record.reason || '',
       isBurstWinner: Boolean(record.isBurstWinner),
+      burstId: record.burstId || '',
+      burstIndex: record.burstIndex ?? null,
+      burstSize: record.burstSize ?? null,
       editUrl: photo.files['edit.jpg']?.url || '',
+      xmpUrl: photo.files['edit.xmp']?.url || '',
       isComplete: Boolean(scan),
       WH: scan?.WH || null,
       faces: (scan?.faces || []).map(face => ({

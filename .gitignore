@@ -82,3 +82,4 @@ yarn-error.log
 # Vercel CLI project link and local env files
 .vercel
 .env.*
+.env*

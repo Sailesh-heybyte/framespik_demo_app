@@ -3,9 +3,8 @@ package com.framespik.c3.fpk
 /**
  * The native cull/edit engine (libfpkengine.so).
  *
- * 4.1 imaging, 4.2 per-photo analysis, 4.3 whole-shoot judging, 4.5 As Shot develop.
- * Checked against the desktop's photoCulling v5.0.3. Imaging stays bit for bit;
- * eye scores and the sensor develop follow the same rules and are not bit-exact.
+ * A port of the desktop's photoCulling v5.0.3, checked against the desktop's own Python
+ * (engine-tests/): imaging bit for bit, culling decisions identical.
  */
 object FpkNative {
     init {
@@ -25,24 +24,58 @@ object FpkNative {
     external fun imagingReport(path: String): String
 
     /**
-     * Stage 4.2. Technical gates plus eyelid scores from `facesJson` (the face-scan document,
-     * or "{}" when the photo has no scan). Always returns JSON; a file that will not decode
-     * is reported inside it rather than thrown.
+     * As each photo arrives: the desktop's per-photo analysis and scene embedding, saved to
+     * [recordPath] for the session cull. [modelsDir] holds the face models (face-*.fpkm or
+     * det_10g / w600k_r50 / 2d106det .onnx) and, optionally, scene-embed.fpkm. Returns the
+     * desktop's live row (JSON). Throws IOException when the models are missing or the photo
+     * cannot be analysed.
      */
     @JvmStatic
-    external fun analyzePhoto(path: String, facesJson: String): String
+    external fun cullAnalyze(photoPath: String, modelsDir: String, recordPath: String): String
 
     /**
-     * Stage 4.3. `photosJson` is an array of analyzePhoto objects with id, camera and an
-     * optional userRole. Returns the session: stars, roles, buckets, burst winners.
+     * The desktop's finish_session over saved records: bursts, RAW+JPEG twins, people, stars,
+     * buckets, keep ranks. [optionsJson]: { strictness: "H"|"M"|"L" } or { duplicates, blinks,
+     * focus }, plus shootType, detectDuplicates, detectEyes, detectBlur, detectHighlights.
      */
     @JvmStatic
-    external fun judgeSession(photosJson: String): String
+    external fun cullSession(recordPaths: Array<String>, optionsJson: String): String
 
     /**
-     * Stage 4.5. Writes a JPEG at `outPath` (As Shot white balance, a light exposure
-     * correction) and returns the edit settings JSON. Throws IOException when it cannot.
+     * The demo app's As Shot develop: writes a JPEG at [outPath] and returns its settings JSON.
+     * Kept until stage 4.5 brings the desktop's editing. Throws IOException when it cannot.
      */
     @JvmStatic
     external fun developPhoto(path: String, outPath: String): String
+
+    /** The edit tables blob (engine-tests/gen/gen_edit_data.py). */
+    @JvmStatic
+    external fun setEditData(path: String)
+
+    /** Event Auto in the desktop's order. Returns a JSON array of panels. */
+    @JvmStatic
+    external fun editAuto(photoPaths: Array<String>, eventDir: String, optionsJson: String): String
+
+    /** Built-in presets from the edit-data blob. */
+    @JvmStatic
+    external fun editPresets(): String
+
+    /** One imported .xmp, .lrtemplate or DNG preset. */
+    @JvmStatic
+    external fun editImportPreset(filePath: String): String
+
+    /** Renders [panelJson] to [outPath]. [maxEdge] 0 keeps the opened size. */
+    @JvmStatic
+    external fun editRender(photoPath: String, panelJson: String, outPath: String, maxEdge: Int): String
+
+    /** The XMP sidecar text for [panelJson]. */
+    @JvmStatic
+    external fun editSidecar(photoPath: String, panelJson: String): String
+
+    /**
+     * Debug builds only. Lists the fixed edit cases into [outDir]/manifest.json and does not
+     * render. Release builds throw UnsupportedOperationException.
+     */
+    @JvmStatic
+    external fun editSelfTest(inputDir: String, outDir: String): String
 }
