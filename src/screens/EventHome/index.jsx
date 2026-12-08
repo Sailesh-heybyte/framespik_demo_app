@@ -11,6 +11,7 @@ import PhotoTile from './PhotoTile';
 import ReceiverCard from './ReceiverCard';
 import SonySetupSheet from './SonySetupSheet';
 import UploadCard from './UploadCard';
+import CullCard from './CullCard';
 import WaitingState from './WaitingState';
 import { openEvent, refreshReceiverInfo } from '../../engine';
 import { useEventsStore } from '../../store/useEventsStore';
@@ -79,6 +80,7 @@ export default function EventHome({ navigation, route }) {
           <View style={styles.header}>
             <ReceiverCard event={event} onOpenSetup={() => setIsSetupOpen(true)} />
             <UploadCard />
+            <CullCard navigation={navigation} />
             <CameraList />
             <FailureNote />
             <ModelBanner />

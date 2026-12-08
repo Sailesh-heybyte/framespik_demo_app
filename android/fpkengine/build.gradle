@@ -1,0 +1,51 @@
+// The cull/edit engine: the desktop's photoCulling Python ported to C++ (src/main/cpp),
+// with a small Kotlin face (src/main/java). Kept out of the app module so React Native's
+// own native build is never touched.
+apply plugin: "com.android.library"
+apply plugin: "org.jetbrains.kotlin.android"
+
+// The same ABIs the React Native build uses; `--active-arch-only` narrows this to the phone's.
+def engineArchitectures() {
+    def value = project.findProperty("reactNativeArchitectures")
+    return value ? value.toString().split(",").collect { it.trim() } : ["arm64-v8a", "armeabi-v7a", "x86", "x86_64"]
+}
+
+android {
+    namespace "com.framespik.c3.fpk"
+    compileSdk rootProject.ext.compileSdkVersion
+    ndkVersion rootProject.ext.ndkVersion
+
+    defaultConfig {
+        minSdkVersion rootProject.ext.minSdkVersion
+        ndk {
+            abiFilters(*engineArchitectures())
+        }
+        externalNativeBuild {
+            cmake {
+                // OpenCV's Android package is built against the shared C++ runtime.
+                arguments "-DANDROID_STL=c++_shared"
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path "src/main/cpp/CMakeLists.txt"
+        }
+    }
+
+    buildFeatures {
+        // OpenCV's native headers and libraries come from its Maven package.
+        prefab true
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    // OpenCV 4.13.0: the version the desktop pins (opencv-python-headless 4.13.0.92).
+    implementation("org.opencv:opencv:4.13.0")
+}

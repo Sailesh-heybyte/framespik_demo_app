@@ -14,7 +14,7 @@ import { useReceiverStore } from '../../store/useReceiverStore';
 import { t } from '../../i18n';
 import { colors, radius, space } from '../../styles/tokens';
 
-const BUSY = ['connecting', 'uploading', 'waitingScan'];
+const BUSY = ['connecting', 'uploading', 'waitingScan', 'waitingCull'];
 
 function countUploaded(photos) {
   return Object.values(photos).filter(photo => photo.uploadState === 'done').length;

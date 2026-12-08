@@ -1,6 +1,7 @@
 apply plugin: "com.android.application"
 apply plugin: "org.jetbrains.kotlin.android"
 apply plugin: "com.facebook.react"
+apply plugin: "com.chaquo.python"
 
 /**
  * This is the configuration block to customize your React Native Android app.
@@ -84,6 +85,10 @@ android {
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 1
         versionName "1.0"
+        ndk {
+            // Chaquopy ships a 64-bit interpreter. The release APK is arm64.
+            abiFilters "arm64-v8a"
+        }
     }
     signingConfigs {
         debug {
@@ -92,6 +97,12 @@ android {
             storePassword 'android'
             keyAlias 'androiddebugkey'
             keyPassword 'android'
+        }
+    }
+    packaging {
+        jniLibs {
+            // React Native, ONNX Runtime and OpenCV each ship the same C++ runtime.
+            pickFirsts += ["**/libc++_shared.so"]
         }
     }
     buildTypes {
@@ -108,7 +119,40 @@ android {
     }
 }
 
+// The desktop cullGrade package, copied in before each build (see syncDesktopPython).
+chaquopy {
+    defaultConfig {
+        version "3.10"
+        // OpenCV's Android wheel is built for 3.10. Homebrew: brew install python@3.10
+        buildPython "/opt/homebrew/bin/python3.10"
+        pip {
+            install "numpy"
+            install "Pillow"
+            install "opencv-python-headless"
+        }
+    }
+}
+
+def desktopDjango = file("../../../desktop/resources/django")
+tasks.register("syncDesktopPython", Copy) {
+    from(desktopDjango) {
+        include "photoCulling/**/*.py"
+        include "utility/**/*.py"
+        exclude "**/tests/**"
+        exclude "**/__pycache__/**"
+    }
+    into layout.projectDirectory.dir("src/main/python/desktop_django")
+}
+preBuild.dependsOn syncDesktopPython
+tasks.configureEach { task ->
+    if (task.name.startsWith("merge") && task.name.endsWith("PythonSources")) {
+        task.dependsOn syncDesktopPython
+    }
+}
+
 dependencies {
+    // The cull/edit engine (desktop photoCulling ported to C++).
+    implementation(project(":fpkengine"))
     // Notifications and the foreground service of the camera receiver.
     implementation("androidx.core:core-ktx:1.13.1")
     // Face scan on the phone (SCRFD, ArcFace, 106 landmarks), same ONNX models as the desktop.

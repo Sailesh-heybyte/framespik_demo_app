@@ -115,14 +115,16 @@ function indexPage() {
           const scan = readJson(path.join(photosDir, id, 'scan.json'));
           const files = fs.readdirSync(path.join(photosDir, id)).filter(name => !name.endsWith('.part'));
           const faces = scan ? scan.faces.length : '…';
-          return `<tr><td>${escapeHtml(id)}</td><td>${faces}</td><td>${escapeHtml(files.join(', '))}</td></tr>`;
+          const record = (scan && scan.photo) || {};
+          const cull = record.starRating ? `${record.starRating}★ ${record.cullRole || ''} ${record.bucket || ''}` : '…';
+          return `<tr><td>${escapeHtml(id)}</td><td>${faces}</td><td>${escapeHtml(cull)}</td><td>${escapeHtml(files.join(', '))}</td></tr>`;
         })
         .join('');
       const peopleCount = people && people.people ? people.people.length : 0;
       const status = manifest ? 'complete' : 'uploading or partial';
       return `<h2>${escapeHtml(event.name || entry.name)}</h2>
         <p>${photos.length} photos · ${peopleCount} people · ${status}</p>
-        <table><tr><th>Photo</th><th>Faces</th><th>Files</th></tr>${rows}</table>`;
+        <table><tr><th>Photo</th><th>Faces</th><th>Cull</th><th>Files</th></tr>${rows}</table>`;
     })
     .join('');
   return `<!doctype html><meta charset="utf-8"><title>DemoCloud</title>
@@ -191,7 +193,9 @@ const server = http.createServer((request, response) => {
       const summary = readJsonText(body);
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.writeFileSync(target, JSON.stringify({ ...summary, receivedAt: Date.now() }, null, 2));
-      log(`★ event complete: ${summary.photos} photos, ${summary.faces} faces, ${summary.people} people`);
+      const cull = summary.cull || {};
+      const cullLine = cull.Best == null ? '' : `, cull ${cull.Best} best / ${cull.Review || 0} review / ${cull.Rejected || 0} rejected`;
+      log(`★ event complete: ${summary.photos} photos, ${summary.faces} faces, ${summary.people} people${cullLine}`);
       send(response, 200, { ok: true });
     });
     return;

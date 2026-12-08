@@ -2,7 +2,8 @@
  * Framespik C³ cloud: everything stored in Vercel Blob, under events/<eventId>/…
  * (same layout as DemoCloud on the PC):
  *   event.json, people.json, manifest.json
- *   photos/<photoId>/<DSC01234.JPG | .ARW>, scan.json, crops/<n>.jpg
+ *   photos/<photoId>/<DSC01234.JPG | .ARW>, scan.json, cull.json, edit.json, edit.jpg, crops/<n>.jpg
+ *   session.json (whole-shoot stars and buckets)
  *
  * Files never pass through this function (Vercel caps request bodies at 4.5 MB): the phone asks
  * for an upload target, then sends the file straight to Blob with a short-lived client token
@@ -222,6 +223,12 @@ export async function readEvent(eventId) {
       jpegUrl: record.jpegName ? photo.files[record.jpegName]?.url || '' : '',
       rawName: record.rawName || '',
       receivedAt: record.receivedAt || 0,
+      starRating: record.starRating ?? null,
+      cullRole: record.cullRole || '',
+      bucket: record.bucket || '',
+      cullReason: record.reason || '',
+      isBurstWinner: Boolean(record.isBurstWinner),
+      editUrl: photo.files['edit.jpg']?.url || '',
       isComplete: Boolean(scan),
       WH: scan?.WH || null,
       faces: (scan?.faces || []).map(face => ({
@@ -253,5 +260,6 @@ export async function readEvent(eventId) {
       photoIds: person.photoIds || [],
       coverUrl: person.coverCrop ? urlOf(person.coverCrop) : '',
     })),
+    session: (await readJson(urlOf('session.json'))) || null,
   };
 }

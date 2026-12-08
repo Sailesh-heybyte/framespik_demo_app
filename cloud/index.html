@@ -95,7 +95,7 @@
     app.innerHTML = `
       <a class="back" href="#/">← All events</a>
       <h1>${esc(event.name || id)}</h1>
-      <div class="sub">${plural(photos.length, 'photo', 'photos')}${manifest ? ` · ${plural(manifest.faces, 'face', 'faces')}` : ''} · ${manifest ? 'complete' : 'still uploading'}${event.device ? ` · sent from ${esc(event.device)}` : ''}</div>
+      <div class="sub">${plural(photos.length, 'photo', 'photos')}${manifest ? ` · ${plural(manifest.faces, 'face', 'faces')}` : ''}${current.session && current.session.roles ? ` · ${current.session.roles.Best || 0} best · ${current.session.roles.Review || 0} review · ${current.session.roles.Rejected || 0} rejected` : ''} · ${manifest ? 'complete' : 'still uploading'}${event.device ? ` · sent from ${esc(event.device)}` : ''}</div>
       ${people.length ? `<h2>People <span class="sub">${plural(people.length, 'person', 'people')}</span></h2>
       <div class="people">${people.map(person => `
         <div class="person">${person.coverUrl ? `<img src="${esc(person.coverUrl)}" alt="">` : ''}${plural(person.photoIds.length, 'photo', 'photos')}</div>`).join('')}</div>` : ''}
@@ -103,7 +103,7 @@
       <div class="grid">${photos.map((photo, i) => `
         <div class="tile" data-i="${i}">
           ${photo.jpegUrl ? `<img loading="lazy" src="${esc(photo.jpegUrl)}" alt="">` : ''}
-          ${photo.isComplete ? `<span class="badge">${plural(photo.faces.length, 'face', 'faces')}</span>` : ''}
+          ${photo.isComplete ? `<span class="badge">${photo.starRating ? `${photo.starRating}★ · ` : ''}${plural(photo.faces.length, 'face', 'faces')}</span>` : ''}
           <span class="kind">${photo.rawName ? 'RAW+JPG' : 'JPG'}</span>
         </div>`).join('')}</div>`;
     app.querySelectorAll('.tile').forEach(tile => tile.addEventListener('click', () => openPhoto(Number(tile.dataset.i))));
@@ -123,6 +123,9 @@
           return `<div class="box ${n === selected ? 'on' : ''}" data-n="${n}" style="left:${(x1 / w) * 100}%;top:${(y1 / h) * 100}%;width:${((x2 - x1) / w) * 100}%;height:${((y2 - y1) / h) * 100}%"><span>${n + 1}</span></div>`;
         }).join('')}
       </div>
+      ${photo.cullRole ? `<p class="sub">${photo.starRating || '–'} stars · ${esc(photo.cullRole)} · ${esc(photo.bucket || '–')}${photo.cullReason ? ` · ${esc(photo.cullReason)}` : ''}</p>` : ''}
+      ${photo.editUrl ? `<div class="title">As Shot edit <span class="sub">separate from the camera JPEG, so face boxes stay on the original</span></div>
+      <div class="frame"><img src="${esc(photo.editUrl)}" alt=""></div>` : ''}
       ${face ? `<div class="facedata">
         ${face.cropUrl ? `<img src="${esc(face.cropUrl)}" alt="">` : ''}
         <table>

@@ -2,6 +2,14 @@ import { PermissionsAndroid, Platform } from 'react-native';
 import C3Engine from '../native/NativeC3Engine';
 import { useReceiverStore } from '../store/useReceiverStore';
 import { useEventsStore } from '../store/useEventsStore';
+import { useCullStore } from '../store/useCullStore';
+import {
+  mockCullSession,
+  mockEditPreview,
+  runMockCull,
+  runMockEdit,
+  stopMockJobs,
+} from './cullMock';
 
 /*
  * The only door from screens to the native photo engine.
@@ -12,6 +20,22 @@ let subscription = null;
 
 function receiver() {
   return useReceiverStore.getState();
+}
+
+function cull() {
+  return useCullStore.getState();
+}
+
+function hasNativeCull() {
+  return typeof C3Engine.startCull === 'function';
+}
+
+function applyCullSession(json) {
+  const session = JSON.parse(json);
+  cull().setSession(session);
+  if (hasNativeCull()) {
+    cull().setNativeCull(true);
+  }
 }
 
 function handleEvent(json) {
@@ -54,6 +78,18 @@ function handleEvent(json) {
       // The address shown is the one picked on the phone; the engine only learns it at the next start.
       state.setUpload({ ...event, cloudUrl: state.upload.cloudUrl || event.cloudUrl });
       break;
+    case 'cull':
+      cull().mergeSession(event);
+      if (event.error) {
+        cull().setSession({ error: event.error });
+      }
+      break;
+    case 'edit':
+      cull().setEdit(event);
+      if (event.photoId && event.previewPath) {
+        cull().setPreview(event.photoId, event.previewPath);
+      }
+      break;
     default:
       break;
   }
@@ -75,6 +111,7 @@ export function getEngineInfo() {
 // Photos not face-scanned yet are scanned by the engine from here on.
 export async function openEvent(event) {
   receiver().openEvent(event.id);
+  cull().openEvent(event.id);
   const eventId = event.id;
   const [stateJson, infoJson, uploadJson] = await Promise.all([
     C3Engine.openEvent(eventId, event.name),
@@ -90,6 +127,13 @@ export async function openEvent(event) {
   const info = JSON.parse(infoJson);
   if (info.eventId === eventId) {
     receiver().setInfo(info);
+  }
+  if (hasNativeCull()) {
+    try {
+      applyCullSession(await C3Engine.getCullSession());
+    } catch {
+      // Older native builds have no cull session yet.
+    }
   }
 }
 
@@ -149,4 +193,83 @@ export function retryFaceModels() {
 
 export function openHotspotSettings() {
   C3Engine.openHotspotSettings();
+}
+
+export async function refreshCullSession() {
+  if (!hasNativeCull()) {
+    return JSON.parse(mockCullSession());
+  }
+  try {
+    const json = await C3Engine.getCullSession();
+    applyCullSession(json);
+    return JSON.parse(json);
+  } catch {
+    cull().setNativeCull(false);
+    return cull().session;
+  }
+}
+
+export async function startCull(strictness = 'M', shootType = 'Wedding') {
+  const eventId = receiver().eventId;
+  const options = JSON.stringify({ strictness, shootType });
+  stopMockJobs();
+  if (!hasNativeCull()) {
+    runMockCull(eventId, strictness);
+    return cull().session;
+  }
+  try {
+    applyCullSession(await C3Engine.startCull(options));
+    return cull().session;
+  } catch (e) {
+    cull().setNativeCull(false);
+    runMockCull(eventId, strictness);
+    cull().setSession({ error: e?.message || '' });
+    return cull().session;
+  }
+}
+
+export async function setCullDecision(photoId, decision) {
+  const payload = JSON.stringify(decision);
+  cull().setDecision(photoId, decision);
+  if (!hasNativeCull()) {
+    return cull().session;
+  }
+  try {
+    applyCullSession(await C3Engine.setCullDecision(photoId, payload));
+  } catch {
+  }
+  return cull().session;
+}
+
+export async function startAutoEdit(strength = 'M', scope = 'keepers') {
+  const eventId = receiver().eventId;
+  const options = JSON.stringify({ strength, scope });
+  stopMockJobs();
+  cull().setEdit({ strength, scope, error: '' });
+  if (!hasNativeCull()) {
+    runMockEdit(eventId, strength, scope);
+    return cull().edit;
+  }
+  try {
+    const json = await C3Engine.startAutoEdit(options);
+    cull().setEdit(JSON.parse(json));
+    cull().setNativeCull(true);
+    return cull().edit;
+  } catch (e) {
+    cull().setNativeCull(false);
+    runMockEdit(eventId, strength, scope);
+    cull().setEdit({ error: e?.message || '' });
+    return cull().edit;
+  }
+}
+
+export async function getEditPreview(photoId) {
+  if (!hasNativeCull()) {
+    return JSON.parse(mockEditPreview(photoId));
+  }
+  try {
+    return JSON.parse(await C3Engine.getEditPreview(photoId));
+  } catch {
+    return JSON.parse(mockEditPreview(photoId));
+  }
 }

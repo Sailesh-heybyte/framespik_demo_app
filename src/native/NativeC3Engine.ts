@@ -27,12 +27,22 @@ export interface Spec extends TurboModule {
   // The one button: every photo of the open event with its face scan, to the cloud. Resolves upload info JSON.
   startUpload(cloudUrl: string): Promise<string>;
   cancelUpload(): void;
-  // { state: 'idle' | 'connecting' | 'uploading' | 'waitingScan' | 'done' | 'failed' | 'cancelled', cloudUrl, … }
+  // { state: 'idle' | 'connecting' | 'uploading' | 'waitingScan' | 'waitingCull' | 'done' | 'failed' | 'cancelled', cloudUrl, … }
   getUploadInfo(): Promise<string>;
   // Download the face models again after a failure, then scan what is waiting.
   retryModels(): void;
   openHotspotSettings(): void;
-  // Engine events, one JSON object each: { type: 'receiver' | 'camera' | 'receiving' | 'photo' | 'failed' | 'models' | 'people' | 'upload', ... }
+  // Cull session for the open event. Options JSON: { strictness: 'H'|'M'|'L', shootType?: string }.
+  // Resolves session JSON: { sessionId, status, percent, processed, total, images: [...] }.
+  startCull(optionsJson: string): Promise<string>;
+  getCullSession(): Promise<string>;
+  // Decision JSON: { starRating?: number, bucketOverride?: string }. Resolves updated session JSON.
+  setCullDecision(photoId: string, decisionJson: string): Promise<string>;
+  // Auto colour for keepers. Options: { strength: 'H'|'M'|'L', scope: 'keepers'|'all' }.
+  startAutoEdit(optionsJson: string): Promise<string>;
+  // { photoId, state, previewPath } for one developed preview JPEG.
+  getEditPreview(photoId: string): Promise<string>;
+  // Engine events, one JSON object each: { type: 'receiver' | 'camera' | 'receiving' | 'photo' | 'failed' | 'models' | 'people' | 'upload' | 'cull' | 'edit', ... }
   readonly onEngineEvent: CodegenTypes.EventEmitter<string>;
 }
 

@@ -22,6 +22,9 @@ DerivedData
 *.xcuserstate
 **/.xcode.env.local
 
+# Desktop Python copied into the app by syncDesktopPython
+android/app/src/main/python/desktop_django/
+
 # Android/IntelliJ
 #
 build/

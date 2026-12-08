@@ -69,6 +69,23 @@ export default function PhotoDetail({ navigation, route }) {
           ))}
         </View>
         <ScanStatus photo={photo} />
+        {photo.starRating ? (
+          <AppText variant="small" tone="secondary">
+            {t('photoCullLine', {
+              stars: photo.starRating,
+              role: photo.cullRole || '',
+              bucket: photo.bucket || '',
+            })}
+          </AppText>
+        ) : null}
+        {photo.editPath ? (
+          <AppText variant="small" tone="secondary">
+            {t('photoEditLine', {
+              kelvin: photo.editTemperatureK ? `${photo.editTemperatureK}K` : 'camera',
+              ev: photo.editExposureEv ?? 0,
+            })}
+          </AppText>
+        ) : null}
         {faces.length ? (
           <AppText variant="small" tone="secondary">
             {t('photoTapFace')}

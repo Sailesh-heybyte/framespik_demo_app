@@ -47,8 +47,17 @@ cd C:\fpk\c3\android
    Cloud layout per event: event.json, people.json, manifest.json,
    photos/<photoId>/<JPG, ARW>, scan.json (faces: embedding 512, facePosition, landmarks5/106, quality), crops/<n>.jpg
    Live cloud: Vercel + Vercel Blob, see cloud/README.md. Set its address in src/config/cloud.js.
-4. Cull + edit: the desktop's own engine (photoCulling/cullGrade), translated to run on the phone,
-   checked against the desktop's Python on the same photos. Screens rebuilt from the desktop PhotoCulling screen. ← next
+4. Cull + edit: the desktop's own engine (photoCulling/cullGrade), translated to run on the phone.
+   Screens rebuilt from the desktop PhotoCulling screen. ✓
+   - 4.1 imaging: decode, sharpness, brightness, hashes → analysis/<file>.imaging.json.
+     This is the only stage checked bit-exact against desktop Python (engine-tests). Real RAW still needs --photos.
+   - 4.2 per-photo analysis: eyes from the face-scan landmarks (aperture, iris, sclera — not Haar), focus and technical flags → analysis/<id>.cull.json
+   - 4.3 whole-shoot judging: bursts, winners, stars, keep/reject → analysis/fpk-session.json
+   - 4.4 Cull screen: buckets, stars, strictness (Run cull). High / Medium / Low follow the desktop focus thresholds (lap 10 / 6 / 4). A star tap is kept as that star.
+   - 4.5 editing: LibRaw half-size sRGB with camera white balance (As Shot), long side 2048, plus a light exposure nudge. Not the desktop DCP / ColorMatrix develop. JPEG edits keep the file's white balance. RAWs that already have an embedded preview still use that preview for 4.1 imaging.
+   - 4.6 cloud: cull.json, edit.json and edit.jpg go up with each photo; session.json is the shoot's stars. The gallery shows stars on the camera JPEG and the edit as its own image.
+
+   Not on the phone: DINOv2 embeddings (bursts are time + hash, so a retake longer than about 8 seconds stays its own stack), identity clustering, and the full desktop camera-raw look.
 
 ## Shareable APK (friends' phones)
 

@@ -17,6 +17,9 @@ function line(upload) {
   if (upload.state === 'waitingScan') {
     return t('uploadWaitingScan', { count: upload.waitingScans ?? 0 });
   }
+  if (upload.state === 'waitingCull') {
+    return t('uploadWaitingCull', { count: upload.waitingCulls ?? 0 });
+  }
   return t('uploadProgress', {
     done: upload.photosDone,
     total: upload.photosTotal,
