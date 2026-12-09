@@ -116,7 +116,7 @@ if(ANDROID)
     find_package(OpenCV REQUIRED CONFIG)
     set(FPK_OPENCV OpenCV::opencv_java4)
 else()
-    find_package(OpenCV 4.13 REQUIRED COMPONENTS core imgproc imgcodecs)
+    find_package(OpenCV 4.13 REQUIRED COMPONENTS core imgproc imgcodecs objdetect)
     set(FPK_OPENCV ${OpenCV_LIBS})
 endif()
 
@@ -132,7 +132,7 @@ target_include_directories(fpk_pillow PUBLIC third_party/pillow)
 # ---- the engine ----
 file(GLOB FPK_SOURCES CONFIGURE_DEPENDS
     fpk/imaging/*.cpp fpk/models/*.cpp fpk/faces/*.cpp fpk/culling/*.cpp
-    fpk/editing/*.cpp fpk/editing/camera_raw/*.cpp)
+    fpk/editing/*.cpp fpk/editing/camera_raw/*.cpp fpk/editing/pending/*.cpp)
 add_library(fpk_core STATIC ${FPK_SOURCES})
 target_include_directories(fpk_core PUBLIC fpk fpk/imaging fpk/models fpk/faces fpk/culling fpk/editing
     fpk/editing/camera_raw

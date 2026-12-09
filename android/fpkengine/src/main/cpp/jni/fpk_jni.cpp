@@ -118,6 +118,18 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_framespik_c3_fpk_FpkNative_editSid
     return call(env, "edit sidecar", [&] { return fpk::edit::sidecarText(file, values); });
 }
 
+// edit_api.h has no write_corrected. Calling a missing symbol would not link.
+extern "C" JNIEXPORT jstring JNICALL Java_com_framespik_c3_fpk_FpkNative_editWriteCorrected(JNIEnv *env, jclass,
+                                                                                           jstring photo, jstring panel,
+                                                                                           jstring outPath) {
+    fromJava(env, photo);
+    fromJava(env, panel);
+    fromJava(env, outPath);
+    env->ThrowNew(env->FindClass("java/io/IOException"),
+                  "NOT-PORTED: auto_color.write_corrected is not exported from edit_api");
+    return nullptr;
+}
+
 // Release native builds define NDEBUG. The Edit screen does not call this.
 extern "C" JNIEXPORT jstring JNICALL Java_com_framespik_c3_fpk_FpkNative_editSelfTest(JNIEnv *env, jclass, jstring inputDir,
                                                                                      jstring outDir) {

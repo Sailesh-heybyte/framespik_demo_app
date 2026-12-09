@@ -1,6 +1,7 @@
-// Camera Raw colour tables and the sRGB / ProPhoto matrices from adobe_tables.py.
+// Camera Raw colour tables. Desktop spec: adobe_tables.py (v5.0.3).
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <stdexcept>
@@ -11,11 +12,17 @@
 
 namespace fpk::edit {
 
+constexpr int kLookTable = 0;
+constexpr int kRgbTable = 1;
+constexpr std::size_t kMaxTableBytes = 8u * 1024u * 1024u;
+constexpr int kChunk = 262144;
+constexpr int kBakeSize = 41;
+
 struct Mat3 {
-    float m[9]{};  // row-major
+    float m[9]{};  // row-major, FROM_SRGB / TO_SRGB order
 };
 
-// float32 copies of adobe_tables.FROM_SRGB / TO_SRGB, computed in float64 from that file's literals.
+// float32 copies of FROM_SRGB / TO_SRGB. Bits are adobe_matrices.inc, from the desktop module.
 const Mat3 &fromSrgbMatrix(const std::string &space);
 const Mat3 &toSrgbMatrix(const std::string &space);
 
@@ -23,7 +30,7 @@ struct LookTable {
     int hueDivisions = 0;
     int satDivisions = 0;
     int valDivisions = 0;
-    // (val, hue, sat, 3) C-order float32
+    // (val, hue, sat, 3) C-order float32. Hue shift in degrees, saturation scale, value scale.
     std::vector<float> deltas;
     bool srgbEncoded = false;
     double minAmount = 0;
@@ -33,6 +40,7 @@ struct LookTable {
 struct RgbTable {
     int dimensions = 0;
     int divisions = 0;
+    // 3D: (n, n, n, 3) indexed [red][green][blue]. 1D: (n, 3). Values 0..1, float32.
     std::vector<float> samples;
     std::string primaries = "prophoto";
     std::string gamma = "linear";
@@ -43,7 +51,7 @@ struct RgbTable {
 
 struct BakedLut {
     int size = 0;
-    // tiles[g, b * size + r] as a CV_32FC3 image of height size and width size*size.
+    // tiles[g, b * size + r], CV_32FC3, height size, width size * size.
     cv::Mat tiles;
 };
 
@@ -52,29 +60,42 @@ public:
     explicit TableError(const std::string &what) : std::runtime_error(what) {}
 };
 
-std::vector<uint8_t> decodeBlob(const std::string &text, const std::string &key = "");
-std::string tableKey(const std::vector<uint8_t> &data);
-
+// parse_table returns LookTable | RgbTable. C++ carries both, with `look` selecting which is set.
 struct ParsedTable {
     bool look = false;
     LookTable lookTable;
     RgbTable rgbTable;
 };
+
+std::vector<uint8_t> decodeBlob(const std::string &text, const std::string &key = "");
+std::string encodeBlob(const std::vector<uint8_t> &data);
+std::string tableKey(const std::vector<uint8_t> &data);
 ParsedTable parseTable(const std::vector<uint8_t> &data);
 
+// _encode / _decode. Per element. Unknown gamma is the linear path (clip, keep float32).
+cv::Mat encode(const cv::Mat &linear, const std::string &gamma);
+cv::Mat decode(const cv::Mat &encoded, const std::string &gamma);
 cv::Mat srgbEncode(const cv::Mat &linear);
 cv::Mat srgbDecode(const cv::Mat &encoded);
-void srgbEncodeInto(const float *linear, float *encoded, size_t n);
-void srgbDecodeInto(const float *encoded, float *linear, size_t n);
+void srgbEncodeInto(const float *linear, float *encoded, std::size_t n);
+void srgbDecodeInto(const float *encoded, float *linear, std::size_t n);
 
+// _convert. float32 s = r*m0; s = s+g*m1; s = s+b*m2, one output channel at a time.
 cv::Mat convertRgb(const cv::Mat &rgb, const Mat3 &matrix);
 
-cv::Mat applyLookTable(const cv::Mat &linearSrgb, const LookTable &table, float amount = 1.f);
-cv::Mat applyRgbTable(const cv::Mat &linearSrgb, const RgbTable &table, float amount = 1.f);
+// _rgb_to_hsv6 / _hsv6_to_rgb. rgb is n*3 interleaved. hue, sat, value are length n.
+void rgbToHsv6(const float *rgb, float *hue, float *sat, float *value, std::size_t n);
+void hsv6ToRgb(const float *hue, const float *sat, const float *value, float *rgb, std::size_t n);
 
-BakedLut bakeLut(const cv::Mat &mappedCube, int size);
-// transform is linear-sRGB in, linear-sRGB out, on an (N, 3) CV_32FC1 or a flat vector.
-BakedLut bake(const std::function<cv::Mat(const cv::Mat &)> &transform, int size = 41);
+// amount is a Python float (double). Look returns the input when amount <= 0, before clipping.
+// RGB clips to [min_amount, max_amount] first, then returns the input when that result is <= 0.
+cv::Mat applyLookTable(const cv::Mat &linearSrgb, const LookTable &table, double amount = 1.0);
+cv::Mat applyLookTableProphoto(const cv::Mat &prophoto, const LookTable &table, double amount = 1.0);
+cv::Mat applyRgbTable(const cv::Mat &linearSrgb, const RgbTable &table, double amount = 1.0);
+
+BakedLut bake(const std::function<cv::Mat(const cv::Mat &)> &transform, int size = kBakeSize);
 cv::Mat applyBaked(const cv::Mat &encoded, const BakedLut &lut);
+// Pack a linear-sRGB cube already in r, g, b order (size^3 pixels) into BakedLut tiles.
+BakedLut bakeLut(const cv::Mat &mappedCube, int size);
 
 }  // namespace fpk::edit

@@ -428,38 +428,31 @@ object Engine : FtpListener {
     developOne(photoStore, photoId)
   }
 
-  /** Arrival does not write an edit. editRender is not the desktop grade yet. */
+  /** Arrival does not write an edit. */
   private fun developOne(photoStore: PhotoStore, photoId: String) {
   }
 
-  /** The desktop's render for the open event. [maxEdge] 0 is full size. */
+  /** The open event's preview. [maxEdge] 0 is full size. */
   fun renderCurrent(photoId: String, panelJson: String, maxEdge: Int): JSONObject {
     val photoStore = store ?: return JSONObject().put("error", "no event")
     return renderEdit(photoStore, photoId, panelJson, maxEdge)
   }
 
-  /** The desktop's render: JPEG, panel JSON and XMP sidecar. [maxEdge] 0 is full size. */
+  /**
+   * JPEG, panel JSON and XMP, through the edit queue.
+   * The host id is the folder this event was opened with.
+   */
   fun renderEdit(photoStore: PhotoStore, photoId: String, panelJson: String, maxEdge: Int): JSONObject {
-    val photo = photoStore.get(photoId) ?: JSONObject()
-    val path = photo.optString("jpegPath").ifEmpty { photo.optString("rawPath") }
-    if (path.isEmpty()) return JSONObject().put("error", "no file")
-    val analysis = File(photoStore.eventDir, "analysis").apply { mkdirs() }
-    val editFile = File(File(photoStore.eventDir, "edits").apply { mkdirs() }, "$photoId.jpg")
-    ensureEditData()
-    val info = JSONObject(FpkNative.editRender(path, panelJson, editFile.absolutePath, maxEdge))
-    File(analysis, "$photoId.edit.json").writeText(panelJson)
-    File(analysis, "$photoId.xmp").writeText(FpkNative.editSidecar(path, panelJson))
-    val fields = JSONObject().put("editPath", editFile.absolutePath).put("editSource", info.optString("source"))
-    photoStore.update(photoId, fields)?.let { emit("photo", JSONObject().put("photo", it)) }
-    return info.put("previewPath", editFile.absolutePath)
+    return EditEngine.editRender(
+      EditEngine.EditHost(photoStore, eventId, baseDir(), ::emit) { eventId == photoStore.eventDir.name },
+      photoId,
+      panelJson,
+      maxEdge,
+    )
   }
 
   /** The measured tables, downloaded or copied into the app folder. Not an APK asset. */
-  fun ensureEditData(): String {
-    val dest = EditDataFiles(File(baseDir(), "fpk-edit")).file()
-    FpkNative.setEditData(dest.absolutePath)
-    return dest.absolutePath
-  }
+  fun ensureEditData(): String = EditEngine.ensureEditData(baseDir())
 
   /** What the Cull screen is showing, saved for the upload. */
   fun setCullResults(json: String) {

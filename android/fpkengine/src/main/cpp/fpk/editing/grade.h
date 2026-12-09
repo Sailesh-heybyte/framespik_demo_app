@@ -1,4 +1,7 @@
-// The preview grade: sliders, curves, profile, geometry. RGB float32 0..1 in, uint8 RGB out.
+// apply_grade (grade.py:112). The body calls the stage units in that order.
+// CV_8UC3 is divided by 255 into float32. CV_32FC3 is already that array.
+// The geometry-only return (grade.py:120) is the original Mat, not gradeOutput.
+// sourceEdge 0 is Python None.
 #pragma once
 
 #include <map>

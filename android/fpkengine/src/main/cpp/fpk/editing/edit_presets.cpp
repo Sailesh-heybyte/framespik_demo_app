@@ -4,17 +4,46 @@
 #include <cctype>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <regex>
 
 #include "crs_settings.h"
 #include "edit_blob.h"
 #include "edit_profiles.h"
 #include "json_dump.h"
-#include "npy.h"
+
+// Python round(). pyjson.h (agent 44) defines these in fpk::edit.
+#if defined(__has_include) && __has_include("pyjson.h")
+#include "pyjson.h"
+#else
+namespace fpk::edit {
+double pyRound(double value, int ndigits);
+long long pyRoundInt(double value);
+}  // namespace fpk::edit
+#endif
 
 namespace fpk::edit {
 
 namespace {
+
+struct Kelvin {
+    bool present = false;
+    double temperature = 0;
+    double tint = 0;
+};
+
+Kelvin kelvinOf(const std::map<std::string, std::string> &found) {
+    Kelvin out;
+    const auto it = found.find("Temperature");
+    if (it == found.end()) return out;
+    out.temperature = crsAmount(it->second);
+    // NaN compares false, so it is kept, matching `if temperature <= 0`.
+    if (out.temperature <= 0.0) return out;
+    const auto tint = found.find("Tint");
+    out.tint = tint == found.end() ? crsAmount("0") : crsAmount(tint->second);
+    out.present = true;
+    return out;
+}
 
 std::string slug(std::string text) {
     std::string out;
@@ -28,39 +57,30 @@ std::string slug(std::string text) {
 }
 
 std::string cleanName(const std::string &name) {
-    std::string text;
-    bool space = false;
-    for (char c : name) {
-        if (c == ' ' || c == '\t' || c == '\n') {
-            if (!text.empty()) space = true;
-            continue;
-        }
-        if (space) {
-            text += ' ';
-            space = false;
-        }
-        text += c;
-    }
+    const std::string text = pyCollapseSpace(name);
     if (text.empty()) throw PresetError("Give the preset a name.");
-    if (text.size() > 80) text.resize(80);
-    return text;
+    return pyFirstChars(text, 80);
 }
 
-fpk::editjson::Json presetValues(const std::map<std::string, std::string> &found,
-                                 const std::map<std::string, std::vector<std::pair<int, int>>> &curves,
+void putCurve(CurveMap &curves, const std::string &channel, CurvePairs pairs) {
+    for (auto &item : curves)
+        if (item.first == channel) {
+            item.second = std::move(pairs);
+            return;
+        }
+    curves.emplace_back(channel, std::move(pairs));
+}
+
+fpk::editjson::Json presetValues(const std::map<std::string, std::string> &found, const CurveMap &curves,
                                  const fpk::editjson::Json &look) {
     fpk::editjson::Json values = panelFromFields(found, curves);
     values.o.erase(std::remove_if(values.o.begin(), values.o.end(), [](const auto &item) { return item.first == "monochrome"; }),
                    values.o.end());
-    const bool grayscale = found.count("ConvertToGrayscale") && [&] {
-        std::string flag = found.at("ConvertToGrayscale");
-        for (char &c : flag) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        return flag == "true";
-    }();
-    std::string profile = look.type == fpk::editjson::Json::Type::Object ? profileIdForLook(look) : std::string();
+    const bool grayscale = found.count("ConvertToGrayscale") && pyFold(found.at("ConvertToGrayscale")) == "true";
+    const bool hasLook = look.type == fpk::editjson::Json::Type::Object && !look.o.empty();
+    std::string profile = hasLook ? profileIdForLook(look) : std::string();
     if (profile.empty() && found.count("CameraProfile")) {
-        std::string camera = found.at("CameraProfile");
-        for (char &c : camera) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        const std::string camera = pyFold(found.at("CameraProfile"));
         const std::pair<const char *, const char *> named[] = {
             {"adobe color", "color"}, {"adobe standard", "standard"}, {"adobe neutral", "neutral"},
             {"adobe portrait", "portrait"}, {"adobe vivid", "vivid"}, {"adobe landscape", "landscape"},
@@ -68,16 +88,28 @@ fpk::editjson::Json presetValues(const std::map<std::string, std::string> &found
         for (const auto &row : named)
             if (camera == row.first) profile = row.second;
     }
+    if (profile.empty() && grayscale) profile = "monochrome";
     if (!profile.empty()) {
         fpk::editjson::Json id;
         id.type = fpk::editjson::Json::Type::String;
         id.s = profile;
         values.o.emplace_back("profile", id);
-    } else if (grayscale) {
-        fpk::editjson::Json id;
-        id.type = fpk::editjson::Json::Type::String;
-        id.s = "monochrome";
-        values.o.emplace_back("profile", id);
+        const bool hex = std::regex_match(profile, std::regex("[0-9A-F]{32}"));
+        if (hex && hasLook && look.hasNumber("amount")) {
+            fpk::editjson::Json amount;
+            amount.type = fpk::editjson::Json::Type::Number;
+            amount.n = static_cast<double>(pyRoundInt(look.number("amount", 0) * 100.0));
+            values.o.emplace_back("profileAmount", amount);
+        }
+    }
+    if (grayscale && profile != "monochrome") {
+        const auto entry = profileEntry(profile);
+        if (!entry || !entry->monochrome) {
+            fpk::editjson::Json flag;
+            flag.type = fpk::editjson::Json::Type::Bool;
+            flag.b = true;
+            values.o.emplace_back("monochrome", flag);
+        }
     }
     return values;
 }
@@ -102,30 +134,22 @@ fpk::editjson::Json publicPreset(const std::string &id, const std::string &name,
     return row;
 }
 
-std::string unescape(std::string text) {
-    text = std::regex_replace(text, std::regex("&amp;"), "&");
-    text = std::regex_replace(text, std::regex("&lt;"), "<");
-    text = std::regex_replace(text, std::regex("&gt;"), ">");
-    text = std::regex_replace(text, std::regex("&quot;"), "\"");
-    return text;
-}
-
-fpk::editjson::Json fromXmp(const std::string &content, const std::string &fallback, const std::string &source, const std::string &group) {
+fpk::editjson::Json fromXmp(const std::string &raw, const std::string &fallback, const std::string &source, const std::string &group,
+                            Kelvin *kelvin) {
+    const std::string content = pythonText(raw);
     const PacketParts packet = readPacket(content);
     if (packet.fields.empty()) throw PresetError("That file is not a Lightroom preset.");
-    auto type = packet.fields.find("PresetType");
-    if (type != packet.fields.end() && type->second == "Look") throw PresetError("That file is a profile. Import it from the Color Profile menu.");
-    if (type != packet.fields.end()) {
-        std::string folded = type->second;
-        for (char &c : folded) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        if (folded == "look") throw PresetError("That file is a profile. Import it from the Color Profile menu.");
-    }
+    const auto type = packet.fields.find("PresetType");
+    if (type != packet.fields.end() && pyFold(type->second) == "look")
+        throw PresetError("That file is a profile. Import it from the Color Profile menu.");
     std::smatch nameMatch;
     const std::regex nameRe("<crs:Name>\\s*<rdf:Alt>\\s*<rdf:li[^>]*>([^<]+)</rdf:li>");
     std::string name = fallback;
-    if (std::regex_search(content, nameMatch, nameRe)) name = unescape(nameMatch[1].str());
+    if (std::regex_search(content, nameMatch, nameRe)) name = pyStrip(htmlUnescape(nameMatch[1].str()));
+    const Kelvin held = kelvinOf(packet.fields);
+    if (kelvin) *kelvin = held;
     const fpk::editjson::Json values = presetValues(packet.fields, packet.curves, packet.look);
-    if (values.o.empty() && !packet.fields.count("Temperature")) throw PresetError("That preset carries no settings the panel can use.");
+    if (values.o.empty() && !held.present) throw PresetError("That preset carries no settings the panel can use.");
     return publicPreset("", cleanName(name), group, source, values);
 }
 
@@ -149,7 +173,7 @@ fpk::editjson::Json builtInPresets() {
         const BlobArray *blob = blobFind(name);
         if (!blob) continue;
         try {
-            fpk::editjson::Json row = fromXmp(blobUtf8(*blob), file.substr(0, file.size() - 4), "builtIn", "Framespik");
+            fpk::editjson::Json row = fromXmp(blobUtf8(*blob), file.substr(0, file.size() - 4), "builtIn", "Framespik", nullptr);
             const std::string id = "builtin-" + slug(file.substr(0, file.size() - 4));
             for (auto &item : row.o)
                 if (item.first == "id") item.second.s = id;
@@ -180,10 +204,13 @@ std::string settingsBlock(const std::string &content) {
     return content.substr(begin, index > begin ? index - begin - 1 : 0);
 }
 
-fpk::editjson::Json fromLua(const std::string &content, const std::string &fallback) {
+namespace {
+
+fpk::editjson::Json fromLua(const std::string &raw, const std::string &fallback, Kelvin *kelvin) {
+    const std::string content = pythonText(raw);
     const std::string body = settingsBlock(content);
     std::map<std::string, std::string> found;
-    std::map<std::string, std::vector<std::pair<int, int>>> curves;
+    CurveMap curves;
     const std::regex tableRe(R"lua((\w+)\s*=\s*\{([^{}]*)\})lua");
     for (auto it = std::sregex_iterator(body.begin(), body.end(), tableRe); it != std::sregex_iterator(); ++it) {
         const std::string key = (*it)[1].str();
@@ -194,11 +221,16 @@ fpk::editjson::Json fromLua(const std::string &content, const std::string &fallb
         const std::regex numRe(R"(-?\d+(?:\.\d+)?)");
         const std::string table = (*it)[2].str();
         std::vector<int> numbers;
-        for (auto n = std::sregex_iterator(table.begin(), table.end(), numRe); n != std::sregex_iterator(); ++n)
-            numbers.push_back(static_cast<int>(fpk::npy::pyRoundInt(std::strtod((*n)[0].str().c_str(), nullptr))));
-        std::vector<std::pair<int, int>> pairs;
+        for (auto n = std::sregex_iterator(table.begin(), table.end(), numRe); n != std::sregex_iterator(); ++n) {
+            const long long rounded = pyRoundInt(std::strtod((*n)[0].str().c_str(), nullptr));
+            if (rounded < static_cast<long long>(std::numeric_limits<int>::min()) ||
+                rounded > static_cast<long long>(std::numeric_limits<int>::max()))
+                throw std::runtime_error("NOT-PORTED: int(round()) does not fit in int");
+            numbers.push_back(static_cast<int>(rounded));
+        }
+        CurvePairs pairs;
         for (size_t i = 0; i + 1 < numbers.size(); i += 2) pairs.emplace_back(numbers[i], numbers[i + 1]);
-        curves[channel] = pairs;
+        putCurve(curves, channel, std::move(pairs));
     }
     const std::regex valueRe(R"lua((\w+)\s*=\s*(?:"([^"]*)"|(-?\d+(?:\.\d+)?)|(true|false))\s*(?=,|\}|\n|$))lua");
     const char *skip[] = {"PresetType", "UUID", "Cluster", "Version", "ProcessVersion", "HasSettings"};
@@ -220,12 +252,15 @@ fpk::editjson::Json fromLua(const std::string &content, const std::string &fallb
     if (std::regex_search(content, title, std::regex(R"lua(\btitle\s*=\s*"([^"]+)")lua"))) name = title[1].str();
     fpk::editjson::Json look;
     look.type = fpk::editjson::Json::Type::Object;
+    const Kelvin held = kelvinOf(found);
+    if (kelvin) *kelvin = held;
     const fpk::editjson::Json values = presetValues(found, curves, look);
-    if (values.o.empty() && !found.count("Temperature")) throw PresetError("That preset carries no settings the panel can use.");
+    if (values.o.empty() && !held.present) throw PresetError("That preset carries no settings the panel can use.");
     return publicPreset("", cleanName(name), "Your presets", "imported", values);
 }
 
-std::string dngToXmp(const std::string &content) {
+std::string dngToXmp(const std::string &raw) {
+    const std::string content = pythonText(raw);
     const std::regex presetRe(
         "<crs:Preset>\\s*<rdf:Description([^>]*)>\\s*<crs:Parameters>\\s*<rdf:Description(.*?)</rdf:Description>\\s*</crs:Parameters>",
         std::regex::icase);
@@ -235,7 +270,7 @@ std::string dngToXmp(const std::string &content) {
     std::string body = found[2].str();
     std::smatch nameMatch;
     std::string name;
-    if (std::regex_search(header, nameMatch, std::regex("crs:Name=\"([^\"]*)\""))) name = unescape(nameMatch[1].str());
+    if (std::regex_search(header, nameMatch, std::regex("crs:Name=\"([^\"]*)\""))) name = htmlUnescape(nameMatch[1].str());
     std::string attributes;
     std::string children;
     const auto split = body.find('>');
@@ -262,7 +297,13 @@ std::string dngToXmp(const std::string &content) {
            attributes + ">" + label + children + "</rdf:Description></rdf:RDF></x:xmpmeta>";
 }
 
-fpk::editjson::Json presetFromFile(const std::string &filePath) {
+struct Loaded {
+    std::string content;
+    std::string stem;
+    std::string kind;
+};
+
+Loaded loadPreset(const std::string &filePath) {
     std::ifstream in(filePath, std::ios::binary);
     if (!in) throw PresetError("That file is not a Lightroom preset.");
     std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -274,9 +315,49 @@ fpk::editjson::Json presetFromFile(const std::string &filePath) {
     if (dot != std::string::npos) stem = stem.substr(0, dot);
     std::string lower = file;
     for (char &c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    if (lower.size() >= 11 && lower.substr(lower.size() - 11) == ".lrtemplate") return fromLua(content, stem);
-    if (lower.size() >= 4 && lower.substr(lower.size() - 4) == ".dng") return fromXmp(dngToXmp(content), stem, "imported", "Your presets");
-    return fromXmp(content, stem, "imported", "Your presets");
+    Loaded loaded;
+    loaded.content = std::move(content);
+    loaded.stem = std::move(stem);
+    if (lower.size() >= 11 && lower.substr(lower.size() - 11) == ".lrtemplate") loaded.kind = "lua";
+    else if (lower.size() >= 4 && lower.substr(lower.size() - 4) == ".dng") loaded.kind = "dng";
+    else loaded.kind = "xmp";
+    return loaded;
+}
+
+fpk::editjson::Json parseLoaded(const Loaded &file, Kelvin *kelvin) {
+    if (file.kind == "lua") return fromLua(file.content, file.stem, kelvin);
+    if (file.kind == "dng") return fromXmp(dngToXmp(file.content), file.stem, "imported", "Your presets", kelvin);
+    return fromXmp(file.content, file.stem, "imported", "Your presets", kelvin);
+}
+
+}  // namespace
+
+fpk::editjson::Json presetFromFile(const std::string &filePath) { return parseLoaded(loadPreset(filePath), nullptr); }
+
+std::string presetPanelJson(const std::string &filePath) {
+    Kelvin held;
+    const fpk::editjson::Json row = parseLoaded(loadPreset(filePath), &held);
+    const fpk::editjson::Json *name = nullptr;
+    const fpk::editjson::Json *values = nullptr;
+    for (const auto &item : row.o) {
+        if (item.first == "name") name = &item.second;
+        if (item.first == "values") values = &item.second;
+    }
+    std::string json = "{\"name\":" + dumpJson(name ? *name : fpk::editjson::Json()) + ",\"temperature\":";
+    if (!held.present) json += "null,\"tint\":null";
+    else json += dumpJson([&] {
+        fpk::editjson::Json n;
+        n.type = fpk::editjson::Json::Type::Number;
+        n.n = held.temperature;
+        return n;
+    }()) + ",\"tint\":" + [&] {
+        fpk::editjson::Json n;
+        n.type = fpk::editjson::Json::Type::Number;
+        n.n = held.tint;
+        return dumpJson(n);
+    }();
+    json += ",\"values\":" + dumpJson(values ? *values : fpk::editjson::Json()) + "}";
+    return json;
 }
 
 }  // namespace fpk::edit

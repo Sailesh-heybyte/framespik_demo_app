@@ -86,19 +86,17 @@ void loadEditBlob(const std::string &path) {
         const uint64_t nbytes = readU64(file.data() + at);
         at += 8;
         if (nbytes > file.size() - at) throw std::runtime_error("edit data blob is truncated");
+        array.bytes.assign(file.begin() + static_cast<std::ptrdiff_t>(at),
+                           file.begin() + static_cast<std::ptrdiff_t>(at + nbytes));
         if (array.dtype == BlobDtype::StrList) {
-            size_t cursor = at;
-            const size_t end = at + static_cast<size_t>(nbytes);
-            while (cursor + 4 <= end) {
-                const uint32_t len = readU32(file.data() + cursor);
+            size_t cursor = 0;
+            while (cursor + 4 <= array.bytes.size()) {
+                const uint32_t len = readU32(array.bytes.data() + cursor);
                 cursor += 4;
-                if (cursor + len > end) throw std::runtime_error("edit data blob string list is truncated");
-                array.strings.emplace_back(reinterpret_cast<const char *>(file.data() + cursor), len);
+                if (cursor + len > array.bytes.size()) throw std::runtime_error("edit data blob string list is truncated");
+                array.strings.emplace_back(reinterpret_cast<const char *>(array.bytes.data() + cursor), len);
                 cursor += len;
             }
-        } else {
-            array.bytes.assign(file.begin() + static_cast<std::ptrdiff_t>(at),
-                               file.begin() + static_cast<std::ptrdiff_t>(at + nbytes));
         }
         at += static_cast<size_t>(nbytes);
         arrays.emplace(std::move(name), std::move(array));

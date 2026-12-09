@@ -1,15 +1,20 @@
+// Desktop v5.0.3 lr_response.py. Operation order and dtypes follow that file under NumPy 2.
 #include "lr_response.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
+#include <list>
+#include <memory>
 #include <mutex>
+#include <stdexcept>
+#include <utility>
 
 #include "edit_blob.h"
-#include "json_dump.h"
-#include "json_util.h"
 #include "local_ops.h"
 #include "npy.h"
+#include "pyjson.h"
 #include "working_space.h"
 
 namespace fpk::edit {
@@ -43,130 +48,249 @@ struct Response {
     std::map<std::string, GradeCube> grades;
 };
 
+struct PresetTable {
+    int levels = 0;
+    std::vector<float> values;
+};
+
+struct Read {
+    enum class Kind { None, Gamma, Stretch };
+    Kind kind = Kind::None;
+    double gamma = 1;
+    std::vector<double> user;
+    std::vector<double> measured;
+};
+
+struct StepDelta {
+    std::vector<float> delta;
+    int levels = 0;
+    Read read;
+};
+
 std::mutex gLock;
 bool gLoaded = false;
-std::optional<Response> gResponse;
-std::map<std::string, std::vector<float>> gPresets;
+std::shared_ptr<const Response> gResponse;
 bool gPresetsLoaded = false;
-std::vector<std::pair<std::string, BakedLut>> gCache;
+std::shared_ptr<const std::map<std::string, PresetTable>> gPresets;
+std::list<std::pair<std::string, BakedLut>> gCache;
 
-double value2(double number) { return fpk::npy::pyRound(number, 2); }
-
-const float *asF32(const BlobArray &array, size_t *count) {
-    if (array.dtype == BlobDtype::F4) return blobF32(array, count);
-    return nullptr;
+int64_t readI64(const uint8_t *p) {
+    uint64_t u = 0;
+    for (int i = 0; i < 8; ++i) u |= static_cast<uint64_t>(p[i]) << (8 * i);
+    return static_cast<int64_t>(u);
 }
 
-std::vector<float> copyF32(const BlobArray *array) {
-    if (!array) return {};
-    size_t n = 0;
-    if (array->dtype == BlobDtype::F4) {
-        const float *p = blobF32(*array, &n);
-        return p ? std::vector<float>(p, p + n) : std::vector<float>{};
+double readF64(const uint8_t *p) {
+    double v = 0;
+    std::memcpy(&v, p, 8);
+    return v;
+}
+
+float readF32(const uint8_t *p) {
+    float v = 0;
+    std::memcpy(&v, p, 4);
+    return v;
+}
+
+int32_t readI32(const uint8_t *p) {
+    uint32_t u = static_cast<uint32_t>(p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24));
+    return static_cast<int32_t>(u);
+}
+
+size_t shapeCount(const BlobArray &array) {
+    if (array.shape.empty()) return 1;
+    size_t n = 1;
+    for (uint64_t d : array.shape) n *= static_cast<size_t>(d);
+    return n;
+}
+
+// float(data[name]) for a 0-d numeric array.
+bool scalarDouble(const BlobArray &array, double &out) {
+    if (array.dtype == BlobDtype::I8 && array.bytes.size() >= 8) {
+        out = static_cast<double>(readI64(array.bytes.data()));
+        return true;
     }
-    if (array->dtype == BlobDtype::F8) {
-        size_t c = 0;
-        const double *p = blobF64(*array, &c);
-        std::vector<float> out(c);
-        for (size_t i = 0; i < c; ++i) out[i] = static_cast<float>(p[i]);
-        return out;
+    if (array.dtype == BlobDtype::I4 && array.bytes.size() >= 4) {
+        out = static_cast<double>(readI32(array.bytes.data()));
+        return true;
     }
-    if (array->dtype == BlobDtype::U2) {
-        const size_t c = array->bytes.size() / 2;
-        std::vector<float> out(c);
-        for (size_t i = 0; i < c; ++i) {
-            const uint16_t v = static_cast<uint16_t>(array->bytes[i * 2] | (array->bytes[i * 2 + 1] << 8));
-            out[i] = static_cast<float>(v) / 65535.f;
+    if (array.dtype == BlobDtype::F8 && array.bytes.size() >= 8) {
+        out = readF64(array.bytes.data());
+        return true;
+    }
+    if (array.dtype == BlobDtype::F4 && array.bytes.size() >= 4) {
+        out = static_cast<double>(readF32(array.bytes.data()));
+        return true;
+    }
+    return false;
+}
+
+// ndarray.astype(float32), then optionally divide by a Python float (NumPy 2 keeps float32).
+bool convertF32(const BlobArray &src, bool divide, double divisor, std::vector<float> &out) {
+    const size_t n = shapeCount(src);
+    const float q = static_cast<float>(divisor);
+    out.assign(n, 0.f);
+    if (src.dtype == BlobDtype::F4) {
+        if (src.bytes.size() < n * 4) return false;
+        for (size_t i = 0; i < n; ++i) out[i] = readF32(src.bytes.data() + i * 4);
+        if (divide)
+            for (size_t i = 0; i < n; ++i) out[i] = out[i] / q;
+        return true;
+    }
+    if (src.dtype == BlobDtype::F8) {
+        if (src.bytes.size() < n * 8) return false;
+        for (size_t i = 0; i < n; ++i) out[i] = static_cast<float>(readF64(src.bytes.data() + i * 8));
+        if (divide)
+            for (size_t i = 0; i < n; ++i) out[i] = out[i] / q;
+        return true;
+    }
+    if (src.dtype == BlobDtype::I2) {
+        if (src.bytes.size() < n * 2) return false;
+        for (size_t i = 0; i < n; ++i) {
+            const uint16_t u = static_cast<uint16_t>(src.bytes[i * 2] | (src.bytes[i * 2 + 1] << 8));
+            out[i] = static_cast<float>(static_cast<int16_t>(u));
         }
-        return out;
+        if (divide)
+            for (size_t i = 0; i < n; ++i) out[i] = out[i] / q;
+        return true;
     }
-    return {};
-}
-
-double scalar(const BlobArray *array, double fallback) {
-    if (!array || array->bytes.empty()) return fallback;
-    if (array->dtype == BlobDtype::F8 && array->bytes.size() >= 8) {
-        double v;
-        std::memcpy(&v, array->bytes.data(), 8);
-        return v;
+    if (src.dtype == BlobDtype::U2) {
+        if (src.bytes.size() < n * 2) return false;
+        for (size_t i = 0; i < n; ++i) {
+            const uint16_t u = static_cast<uint16_t>(src.bytes[i * 2] | (src.bytes[i * 2 + 1] << 8));
+            out[i] = static_cast<float>(u);
+        }
+        if (divide)
+            for (size_t i = 0; i < n; ++i) out[i] = out[i] / q;
+        return true;
     }
-    if (array->dtype == BlobDtype::F4 && array->bytes.size() >= 4) {
-        float v;
-        std::memcpy(&v, array->bytes.data(), 4);
-        return v;
+    if (src.dtype == BlobDtype::I4) {
+        if (src.bytes.size() < n * 4) return false;
+        for (size_t i = 0; i < n; ++i) out[i] = static_cast<float>(readI32(src.bytes.data() + i * 4));
+        if (divide)
+            for (size_t i = 0; i < n; ++i) out[i] = out[i] / q;
+        return true;
     }
-    if (array->dtype == BlobDtype::I4 && array->bytes.size() >= 4) {
-        int32_t v;
-        std::memcpy(&v, array->bytes.data(), 4);
-        return v;
+    if (src.dtype == BlobDtype::I8) {
+        if (src.bytes.size() < n * 8) return false;
+        for (size_t i = 0; i < n; ++i) out[i] = static_cast<float>(static_cast<double>(readI64(src.bytes.data() + i * 8)));
+        if (divide)
+            for (size_t i = 0; i < n; ++i) out[i] = out[i] / q;
+        return true;
     }
-    if (array->dtype == BlobDtype::I8 && array->bytes.size() >= 8) {
-        int64_t v;
-        std::memcpy(&v, array->bytes.data(), 8);
-        return static_cast<double>(v);
+    if (src.dtype == BlobDtype::U1) {
+        if (src.bytes.size() < n) return false;
+        for (size_t i = 0; i < n; ++i) out[i] = static_cast<float>(src.bytes[i]);
+        if (divide)
+            for (size_t i = 0; i < n; ++i) out[i] = out[i] / q;
+        return true;
     }
-    return fallback;
+    return false;
 }
 
 std::string textOf(const BlobArray *array) {
     if (!array) return {};
     if (!array->strings.empty()) return array->strings[0];
-    return blobUtf8(*array);
+    return std::string(reinterpret_cast<const char *>(array->bytes.data()), array->bytes.size());
 }
 
-const Response *loadLocked() {
-    if (gLoaded) return gResponse ? &*gResponse : nullptr;
+bool cubeOk(const std::vector<uint64_t> &shape, int &n, int &levels) {
+    if (shape.size() != 5 || shape[4] != 3 || shape[1] != shape[2] || shape[1] != shape[3] || shape[1] < 2) return false;
+    n = static_cast<int>(shape[0]);
+    levels = static_cast<int>(shape[1]);
+    return true;
+}
+
+const std::shared_ptr<const Response> &loadLocked() {
+    if (gLoaded) return gResponse;
     gLoaded = true;
+    gResponse.reset();
     const BlobArray *quantA = blobFind("quant");
     const BlobArray *levelsA = blobFind("levels");
-    if (!quantA || !levelsA) return nullptr;
-    Response response;
-    response.levels = static_cast<int>(scalar(levelsA, 0));
-    const double quant = scalar(quantA, 1.0);
-    if (const BlobArray *space = blobFind("space")) response.space = textOf(space);
-    if (response.space.empty()) response.space = "srgb";
+    if (!quantA || !levelsA) return gResponse;
+    double quantD = 0;
+    double levelsD = 0;
+    if (!scalarDouble(*quantA, quantD) || !scalarDouble(*levelsA, levelsD)) return gResponse;
+    auto response = std::make_shared<Response>();
+    response->levels = static_cast<int>(levelsD);
+    if (const BlobArray *space = blobFind("space")) {
+        response->space = textOf(space);
+        if (response->space.empty()) response->space = "srgb";
+    }
     std::vector<std::string> names = blobNames();
     for (const std::string &name : names) {
-        if (name.rfind("slider/", 0) == 0 && name.size() > 16 && name.compare(name.size() - 8, 8, "/amounts") == 0) {
-            const std::string key = name.substr(7, name.size() - 7 - 8);
+        std::vector<std::string> parts;
+        for (size_t start = 0; start <= name.size();) {
+            const size_t slash = name.find('/', start);
+            if (slash == std::string::npos) {
+                parts.push_back(name.substr(start));
+                break;
+            }
+            parts.push_back(name.substr(start, slash - start));
+            start = slash + 1;
+        }
+        if (parts.size() < 3) continue;
+        if (parts[0] == "slider" && parts[2] == "amounts") {
+            const std::string &key = parts[1];
+            const BlobArray *amounts = blobFind(name);
+            const BlobArray *deltas = blobFind("slider/" + key + "/deltas");
+            if (!amounts || !deltas) return gResponse;
+            int n = 0, levels = 0;
+            if (!cubeOk(deltas->shape, n, levels)) return gResponse;
             Slider slider;
-            slider.amounts = copyF32(blobFind(name));
-            slider.deltas = copyF32(blobFind("slider/" + key + "/deltas"));
-            if (quant) {
-                for (float &v : slider.deltas) v = static_cast<float>(v / quant);
-            }
-            slider.levels = response.levels;
-            if (!slider.amounts.empty() && !slider.deltas.empty()) response.sliders.emplace(key, std::move(slider));
-        } else if (name.rfind("grade/", 0) == 0 && name.size() > 12 && name.compare(name.size() - 5, 5, "/hues") == 0) {
-            const std::string key = name.substr(6, name.size() - 6 - 5);
+            slider.levels = levels;
+            if (!convertF32(*amounts, false, 1.0, slider.amounts)) return gResponse;
+            if (!convertF32(*deltas, true, quantD, slider.deltas)) return gResponse;
+            if (static_cast<int>(slider.amounts.size()) != n) return gResponse;
+            if (slider.deltas.size() != static_cast<size_t>(n) * levels * levels * levels * 3) return gResponse;
+            response->sliders.emplace(key, std::move(slider));
+        } else if (parts[0] == "grade" && parts[2] == "hues") {
+            const std::string &key = parts[1];
+            const BlobArray *hues = blobFind(name);
+            const BlobArray *sats = blobFind("grade/" + key + "/sats");
+            const BlobArray *deltas = blobFind("grade/" + key + "/deltas");
+            if (!hues || !sats || !deltas) return gResponse;
+            int n = 0, levels = 0;
+            if (!cubeOk(deltas->shape, n, levels)) return gResponse;
             GradeCube grade;
-            grade.hues = copyF32(blobFind(name));
-            grade.sats = copyF32(blobFind("grade/" + key + "/sats"));
-            grade.deltas = copyF32(blobFind("grade/" + key + "/deltas"));
-            if (quant) {
-                for (float &v : grade.deltas) v = static_cast<float>(v / quant);
-            }
-            grade.levels = response.levels;
-            if (!grade.hues.empty() && !grade.sats.empty() && !grade.deltas.empty())
-                response.grades.emplace(key, std::move(grade));
+            grade.levels = levels;
+            if (!convertF32(*hues, false, 1.0, grade.hues)) return gResponse;
+            if (!convertF32(*sats, false, 1.0, grade.sats)) return gResponse;
+            if (!convertF32(*deltas, true, quantD, grade.deltas)) return gResponse;
+            if (grade.hues.empty() || grade.sats.empty()) return gResponse;
+            if (static_cast<int>(grade.hues.size()) * static_cast<int>(grade.sats.size()) != n) return gResponse;
+            response->grades.emplace(key, std::move(grade));
         }
     }
-    if (response.sliders.empty() && response.grades.empty()) return nullptr;
     gResponse = std::move(response);
-    return &*gResponse;
+    return gResponse;
 }
 
-const std::map<std::string, std::vector<float>> &presetTables() {
-    if (!gPresetsLoaded) {
-        gPresetsLoaded = true;
-        const BlobArray *keys = blobFind("keys");
-        if (keys) {
-            for (size_t i = 0; i < keys->strings.size(); ++i) {
-                std::vector<float> table = copyF32(blobFind("table/" + std::to_string(i)));
-                if (!table.empty()) gPresets.emplace(keys->strings[i], std::move(table));
+const std::shared_ptr<const std::map<std::string, PresetTable>> &presetTablesLocked() {
+    if (gPresetsLoaded) return gPresets;
+    gPresetsLoaded = true;
+    auto tables = std::make_shared<std::map<std::string, PresetTable>>();
+    const BlobArray *keys = blobFind("keys");
+    if (keys && !keys->strings.empty()) {
+        bool ok = true;
+        for (size_t i = 0; i < keys->strings.size(); ++i) {
+            const BlobArray *table = blobFind("table/" + std::to_string(i));
+            if (!table || table->shape.size() != 4 || table->shape[0] != table->shape[1] || table->shape[0] != table->shape[2] ||
+                table->shape[3] != 3) {
+                ok = false;
+                break;
             }
+            PresetTable preset;
+            preset.levels = static_cast<int>(table->shape[0]);
+            if (!convertF32(*table, true, 65535.0, preset.values)) {
+                ok = false;
+                break;
+            }
+            tables->emplace(keys->strings[i], std::move(preset));
         }
+        if (!ok) tables->clear();
     }
+    gPresets = std::move(tables);
     return gPresets;
 }
 
@@ -175,36 +299,201 @@ std::string pictureTag(const Stage &stage) {
     return {};
 }
 
-bool truthy(double v) { return v != 0.0; }
+bool startsWith(const std::string &text, const char *prefix) {
+    const size_t n = std::strlen(prefix);
+    return text.size() >= n && text.compare(0, n, prefix) == 0;
+}
 
-std::string numJson(double v) { return pyFloat(v); }
+bool endsWith(const std::string &text, const char *suffix) {
+    const size_t n = std::strlen(suffix);
+    return text.size() >= n && text.compare(text.size() - n, n, suffix) == 0;
+}
 
-std::string stageJson(const Stage &stage, bool plain) {
-    using fpk::editjson::quote;
-    if (stage.kind == Stage::Kind::Grade)
-        return "[" + quote("grade") + ", " + quote(stage.region) + ", " + numJson(stage.hue) + ", " + numJson(stage.sat) + ", " +
-               numJson(stage.shift) + "]";
-    if (stage.kind == Stage::Kind::Wheel)
-        return "[" + quote("wheel") + ", " + quote(stage.region) + ", " + numJson(stage.hue) + ", " + numJson(stage.sat) + ", " +
-               numJson(stage.lum) + "]";
-    if (stage.kind == Stage::Kind::Balance) return "[" + quote("balance") + ", " + numJson(stage.value) + "]";
-    if (stage.kind == Stage::Kind::Blend) return "[" + quote("blend") + ", " + numJson(stage.value) + "]";
-    std::string out = "[" + quote(stage.key) + ", " + numJson(stage.value);
-    if (!plain && stage.hasTag) out += ", [" + quote(stage.tag) + ", " + numJson(stage.tagN) + "]";
-    else if (stage.hasSplits)
-        out += ", [" + numJson(stage.splits[0]) + ", " + numJson(stage.splits[1]) + ", " + numJson(stage.splits[2]) + "]";
-    out += "]";
+std::string together(const std::string &key) {
+    for (const char *cal : kCalKeys)
+        if (key == cal) return "calibration";
+    bool band = false;
+    for (const char *name : kHslBands)
+        if (endsWith(key, name)) band = true;
+    if (band) {
+        for (const char *kind : kHslKinds)
+            if (startsWith(key, (std::string(kind) + "Adjustment").c_str())) return "hsl";
+    }
+    return {};
+}
+
+PyJson pyArray() {
+    PyJson j;
+    j.kind = Kind::Array;
+    return j;
+}
+
+bool identityCurve(const CurvePoints &points) {
+    return points.size() == 2 && points[0].first == 0.0 && points[0].second == 0.0 && points[1].first == 1.0 &&
+           points[1].second == 1.0;
+}
+
+PyJson stagePy(const Stage &stage, bool plain) {
+    PyJson row = pyArray();
+    if (stage.kind == Stage::Kind::Grade) {
+        row.a.push_back(pyStr("grade"));
+        row.a.push_back(pyStr(stage.region));
+        row.a.push_back(pyFloat(stage.hue));
+        row.a.push_back(pyFloat(stage.sat));
+        row.a.push_back(pyFloat(stage.shift));
+        return row;
+    }
+    if (stage.kind == Stage::Kind::Wheel) {
+        row.a.push_back(pyStr("wheel"));
+        row.a.push_back(pyStr(stage.region));
+        row.a.push_back(pyFloat(stage.hue));
+        row.a.push_back(pyFloat(stage.sat));
+        row.a.push_back(pyFloat(stage.lum));
+        return row;
+    }
+    if (stage.kind == Stage::Kind::Balance) {
+        row.a.push_back(pyStr("balance"));
+        row.a.push_back(pyFloat(stage.value));
+        return row;
+    }
+    if (stage.kind == Stage::Kind::Blend) {
+        row.a.push_back(pyStr("blend"));
+        row.a.push_back(pyFloat(stage.value));
+        return row;
+    }
+    row.a.push_back(pyStr(stage.key));
+    row.a.push_back(pyFloat(stage.value));
+    if (!plain && stage.hasTag) {
+        PyJson tag = pyArray();
+        tag.a.push_back(pyStr(stage.tag));
+        tag.a.push_back(pyFloat(stage.tagN));
+        row.a.push_back(std::move(tag));
+    } else if (stage.hasSplits) {
+        PyJson splits = pyArray();
+        splits.a.push_back(pyFloat(stage.splits[0]));
+        splits.a.push_back(pyFloat(stage.splits[1]));
+        splits.a.push_back(pyFloat(stage.splits[2]));
+        row.a.push_back(std::move(splits));
+    }
+    return row;
+}
+
+void appendHex(std::string &out, double value) {
+    std::uint64_t bits = 0;
+    std::memcpy(&bits, &value, sizeof bits);
+    static const char *kHex = "0123456789abcdef";
+    for (int i = 15; i >= 0; --i) out.push_back(kHex[(bits >> (i * 4)) & 0xf]);
+}
+
+std::string cacheKeyOf(const std::string &prefix, const std::vector<Stage> &stages) {
+    std::string out = prefix;
+    for (const Stage &stage : stages) {
+        out.push_back('|');
+        out += std::to_string(static_cast<int>(stage.kind));
+        out.push_back(':');
+        out += stage.key;
+        out.push_back(':');
+        out += stage.region;
+        appendHex(out, stage.value);
+        appendHex(out, stage.hue);
+        appendHex(out, stage.sat);
+        appendHex(out, stage.lum);
+        appendHex(out, stage.shift);
+        if (stage.hasTag) {
+            out.push_back(':');
+            out += stage.tag;
+            appendHex(out, stage.tagN);
+        }
+        if (stage.hasSplits) {
+            appendHex(out, stage.splits[0]);
+            appendHex(out, stage.splits[1]);
+            appendHex(out, stage.splits[2]);
+        }
+    }
     return out;
 }
 
-std::string stagesJson(const std::vector<Stage> &stages, bool plain) {
-    std::string out = "[";
-    for (size_t i = 0; i < stages.size(); ++i) {
-        if (i) out += ", ";
-        out += stageJson(stages[i], plain);
+std::optional<BakedLut> cacheCopy(const std::string &key, bool moveToEnd) {
+    for (auto it = gCache.begin(); it != gCache.end(); ++it) {
+        if (it->first != key) continue;
+        if (moveToEnd) gCache.splice(gCache.end(), gCache, it);
+        return it->second;
     }
-    out += "]";
-    return out;
+    return std::nullopt;
+}
+
+void cachePut(const std::string &key, BakedLut lut) {
+    gCache.emplace_back(key, std::move(lut));
+    while (static_cast<int>(gCache.size()) > kCache) gCache.pop_front();
+}
+
+// np.linspace(0, 1, levels, dtype=float32): the ramp is computed in float64, then cast once.
+std::vector<float> grid(int levels) {
+    std::vector<float> ramp(static_cast<size_t>(levels));
+    if (levels == 1) {
+        ramp[0] = 0.f;
+    } else if (levels > 1) {
+        const double step = 1.0 / static_cast<double>(levels - 1);
+        for (int i = 0; i < levels; ++i) {
+            double y = static_cast<double>(i) * step;
+            if (i == levels - 1) y = 1.0;
+            ramp[static_cast<size_t>(i)] = static_cast<float>(y);
+        }
+    }
+    std::vector<float> points(static_cast<size_t>(levels) * levels * levels * 3);
+    size_t at = 0;
+    for (int r = 0; r < levels; ++r)
+        for (int g = 0; g < levels; ++g)
+            for (int b = 0; b < levels; ++b) {
+                points[at++] = ramp[static_cast<size_t>(r)];
+                points[at++] = ramp[static_cast<size_t>(g)];
+                points[at++] = ramp[static_cast<size_t>(b)];
+            }
+    return points;
+}
+
+float clip01(float v) {
+    if (v < 0.f) return 0.f;
+    if (v > 1.f) return 1.f;
+    return v;
+}
+
+// _sample. float32 - int32 is float64, then one astype(float32). The blends stay float32.
+void sampleCube(const float *table, int levels, const float *points, int count, float *out) {
+    if (levels < 2) throw std::runtime_error("NOT-PORTED: lr_response cube has fewer than 2 levels");
+    const int last = levels - 1;
+    const int cap = levels - 2;
+    for (int i = 0; i < count; ++i) {
+        int base[3];
+        float frac[3];
+        for (int c = 0; c < 3; ++c) {
+            const float scaled = clip01(points[i * 3 + c]) * static_cast<float>(last);
+            const float floored = std::floor(scaled);
+            int b = static_cast<int>(floored);
+            if (b > cap) b = cap;
+            if (b < 0) b = 0;
+            base[c] = b;
+            frac[c] = static_cast<float>(static_cast<double>(scaled) - static_cast<double>(b));
+        }
+        const float fr = frac[0];
+        const float fg = frac[1];
+        const float fb = frac[2];
+        const float omr = 1.f - fr;
+        const float omg = 1.f - fg;
+        const float omb = 1.f - fb;
+        auto at = [&](int r, int g, int b, int c) {
+            return table[(((static_cast<size_t>(r) * static_cast<size_t>(levels) + static_cast<size_t>(g)) * levels + b) * 3) + c];
+        };
+        for (int c = 0; c < 3; ++c) {
+            const float c00 = at(base[0], base[1], base[2], c) * omr + at(base[0] + 1, base[1], base[2], c) * fr;
+            const float c01 = at(base[0], base[1], base[2] + 1, c) * omr + at(base[0] + 1, base[1], base[2] + 1, c) * fr;
+            const float c10 = at(base[0], base[1] + 1, base[2], c) * omr + at(base[0] + 1, base[1] + 1, base[2], c) * fr;
+            const float c11 = at(base[0], base[1] + 1, base[2] + 1, c) * omr + at(base[0] + 1, base[1] + 1, base[2] + 1, c) * fr;
+            const float c0 = c00 * omg + c10 * fg;
+            const float c1 = c01 * omg + c11 * fg;
+            out[i * 3 + c] = c0 * omb + c1 * fb;
+        }
+    }
 }
 
 BakedLut asLut(const std::vector<float> &table, int levels) {
@@ -214,130 +503,105 @@ BakedLut asLut(const std::vector<float> &table, int levels) {
     for (int g = 0; g < levels; ++g)
         for (int b = 0; b < levels; ++b)
             for (int r = 0; r < levels; ++r) {
-                const size_t src = (static_cast<size_t>((r * levels + g) * levels + b)) * 3;
+                const size_t src = (static_cast<size_t>(r * levels + g) * levels + b) * 3;
                 lut.tiles.at<cv::Vec3f>(g, b * levels + r) = cv::Vec3f(table[src], table[src + 1], table[src + 2]);
             }
     return lut;
 }
 
-void sampleCube(const float *table, int levels, const float *points, int count, float *out) {
-    const int last = levels - 1;
-    const int cap = std::max(0, levels - 2);
-    for (int i = 0; i < count; ++i) {
-        int base[3];
-        float frac[3];
-        for (int c = 0; c < 3; ++c) {
-            const float scaled = std::min(1.f, std::max(0.f, points[i * 3 + c])) * static_cast<float>(last);
-            int b = static_cast<int>(std::floor(scaled));
-            if (b > cap) b = cap;
-            if (b < 0) b = 0;
-            base[c] = b;
-            frac[c] = scaled - static_cast<float>(b);
-        }
-        auto at = [&](int r, int g, int b, int c) {
-            return table[(((static_cast<size_t>(r) * levels + g) * levels + b) * 3) + c];
-        };
-        for (int c = 0; c < 3; ++c) {
-            const float c00 = at(base[0], base[1], base[2], c) * (1.f - frac[0]) + at(base[0] + 1, base[1], base[2], c) * frac[0];
-            const float c01 = at(base[0], base[1], base[2] + 1, c) * (1.f - frac[0]) + at(base[0] + 1, base[1], base[2] + 1, c) * frac[0];
-            const float c10 = at(base[0], base[1] + 1, base[2], c) * (1.f - frac[0]) + at(base[0] + 1, base[1] + 1, base[2], c) * frac[0];
-            const float c11 = at(base[0], base[1] + 1, base[2] + 1, c) * (1.f - frac[0]) + at(base[0] + 1, base[1] + 1, base[2] + 1, c) * frac[0];
-            const float c0 = c00 * (1.f - frac[1]) + c10 * frac[1];
-            const float c1 = c01 * (1.f - frac[1]) + c11 * frac[1];
-            out[i * 3 + c] = c0 * (1.f - frac[2]) + c1 * frac[2];
-        }
-    }
-}
-
-std::vector<float> grid(int levels) {
-    std::vector<float> ramp(levels);
-    for (int i = 0; i < levels; ++i) ramp[i] = levels == 1 ? 0.f : static_cast<float>(static_cast<double>(i) / (levels - 1));
-    std::vector<float> points(static_cast<size_t>(levels) * levels * levels * 3);
-    size_t at = 0;
-    for (int r = 0; r < levels; ++r)
-        for (int g = 0; g < levels; ++g)
-            for (int b = 0; b < levels; ++b) {
-                points[at++] = ramp[r];
-                points[at++] = ramp[g];
-                points[at++] = ramp[b];
-            }
-    return points;
-}
+size_t cellOf(int levels) { return static_cast<size_t>(levels) * levels * levels * 3; }
 
 const float *deltaAt(const Slider &slider, int index) {
-    const size_t cell = static_cast<size_t>(slider.levels) * slider.levels * slider.levels * 3;
-    return slider.deltas.data() + static_cast<size_t>(index) * cell;
+    return slider.deltas.data() + static_cast<size_t>(index) * cellOf(slider.levels);
 }
 
-std::vector<float> sliderDelta(const Slider &slider, double value) {
-    if (!value || slider.amounts.empty() || slider.levels < 2) return {};
-    std::vector<int> side;
-    for (size_t i = 0; i < slider.amounts.size(); ++i) {
-        if (value > 0 && slider.amounts[i] > 0) side.push_back(static_cast<int>(i));
-        if (value < 0 && slider.amounts[i] < 0) side.push_back(static_cast<int>(i));
+int firstAmount(const std::vector<float> &amounts, float amount) {
+    for (size_t i = 0; i < amounts.size(); ++i)
+        if (amounts[i] == amount) return static_cast<int>(i);
+    return -1;
+}
+
+std::optional<std::vector<float>> sliderDelta(const Slider &slider, double value) {
+    if (value == 0.0 || slider.amounts.empty() || slider.levels < 2) return std::nullopt;
+    std::vector<float> nearest;
+    for (float amount : slider.amounts) {
+        if (value > 0.0 && amount > 0.f) nearest.push_back(amount);
+        if (value < 0.0 && amount < 0.f) nearest.push_back(amount);
     }
-    if (side.empty()) return {};
-    std::stable_sort(side.begin(), side.end(), [&](int a, int b) { return std::fabs(slider.amounts[a]) < std::fabs(slider.amounts[b]); });
-    const size_t cell = static_cast<size_t>(slider.levels) * slider.levels * slider.levels * 3;
-    double lowerAmount = 0;
+    if (nearest.empty()) return std::nullopt;
+    std::stable_sort(nearest.begin(), nearest.end(), [](float a, float b) { return std::fabs(a) < std::fabs(b); });
+    const size_t cell = cellOf(slider.levels);
+    double lowerAmount = 0.0;
     const float *lower = nullptr;
-    for (int index : side) {
+    for (float amount : nearest) {
+        const int index = firstAmount(slider.amounts, amount);
+        if (index < 0) return std::nullopt;
         const float *delta = deltaAt(slider, index);
-        const double amount = slider.amounts[index];
-        if (std::fabs(value) <= std::fabs(amount)) {
-            const double t = (value - lowerAmount) / (amount - lowerAmount);
+        if (std::fabs(static_cast<float>(value)) <= std::fabs(amount)) {
+            const float denom = amount - static_cast<float>(lowerAmount);
+            const float t = static_cast<float>(value - lowerAmount) / denom;
             std::vector<float> out(cell);
             if (!lower) {
-                for (size_t i = 0; i < cell; ++i) out[i] = static_cast<float>(delta[i] * t);
+                for (size_t i = 0; i < cell; ++i) out[i] = delta[i] * t;
             } else {
-                for (size_t i = 0; i < cell; ++i) out[i] = static_cast<float>(lower[i] + (delta[i] - lower[i]) * t);
+                for (size_t i = 0; i < cell; ++i) {
+                    const float diff = delta[i] - lower[i];
+                    out[i] = lower[i] + diff * t;
+                }
             }
             return out;
         }
-        lowerAmount = amount;
+        lowerAmount = static_cast<double>(amount);
         lower = delta;
     }
-    return lower ? std::vector<float>(lower, lower + cell) : std::vector<float>{};
+    if (!lower) return std::nullopt;
+    return std::vector<float>(lower, lower + cell);
 }
 
-std::vector<float> gradeDelta(const GradeCube &grade, double hue, double sat) {
-    if (sat <= 0 || grade.hues.empty() || grade.sats.empty() || grade.levels < 2) return {};
-    hue = std::fmod(hue, 360.0);
-    if (hue < 0) hue += 360.0;
+std::optional<std::vector<float>> gradeDelta(const GradeCube &grade, double hueIn, double sat) {
+    if (sat <= 0.0 || grade.hues.empty() || grade.sats.empty() || grade.levels < 2) return std::nullopt;
+    double hue = std::fmod(hueIn, 360.0);
+    if (hue < 0.0) hue += 360.0;
     const int nHue = static_cast<int>(grade.hues.size());
+    const int nSat = static_cast<int>(grade.sats.size());
+    const float key = static_cast<float>(hue);
     int upper = 0;
-    while (upper < nHue && grade.hues[upper] <= hue) ++upper;
+    while (upper < nHue && !(grade.hues[static_cast<size_t>(upper)] > key)) ++upper;
     upper %= nHue;
     const int lower = (upper - 1 + nHue) % nHue;
-    double span = std::fmod(grade.hues[upper] - grade.hues[lower], 360.0);
-    if (span < 0) span += 360.0;
-    if (span == 0) span = 360.0;
-    double from = std::fmod(hue - grade.hues[lower], 360.0);
-    if (from < 0) from += 360.0;
-    const double t = from / span;
-    const int L = grade.levels;
-    const size_t cell = static_cast<size_t>(L) * L * L * 3;
-    const int nSat = static_cast<int>(grade.sats.size());
+    float span = std::fmod(grade.hues[static_cast<size_t>(upper)] - grade.hues[static_cast<size_t>(lower)], 360.f);
+    if (span < 0.f) span += 360.f;
+    if (span == 0.f) span = 360.f;
+    float from = std::fmod(static_cast<float>(hue) - grade.hues[static_cast<size_t>(lower)], 360.f);
+    if (from < 0.f) from += 360.f;
+    const float t = from / span;
+    const size_t cell = cellOf(grade.levels);
     auto atSat = [&](int satIndex, std::vector<float> &out) {
         const float *a = grade.deltas.data() + (static_cast<size_t>(satIndex) * nHue + lower) * cell;
         const float *b = grade.deltas.data() + (static_cast<size_t>(satIndex) * nHue + upper) * cell;
         out.resize(cell);
-        for (size_t i = 0; i < cell; ++i) out[i] = static_cast<float>(a[i] * (1.0 - t) + b[i] * t);
+        const float om = 1.f - t;
+        for (size_t i = 0; i < cell; ++i) out[i] = a[i] * om + b[i] * t;
     };
-    std::vector<float> lo, hi, out;
-    if (sat <= grade.sats[0]) {
+    std::vector<float> out;
+    if (static_cast<float>(sat) <= grade.sats[0]) {
         atSat(0, out);
-        const double w = sat / grade.sats[0];
-        for (float &v : out) v = static_cast<float>(v * w);
+        const float w = static_cast<float>(sat) / grade.sats[0];
+        for (float &v : out) v = v * w;
         return out;
     }
     for (int index = 1; index < nSat; ++index) {
-        if (sat <= grade.sats[index]) {
+        if (static_cast<float>(sat) <= grade.sats[static_cast<size_t>(index)]) {
+            std::vector<float> lo;
+            std::vector<float> hi;
             atSat(index - 1, lo);
             atSat(index, hi);
-            const double w = (sat - grade.sats[index - 1]) / (grade.sats[index] - grade.sats[index - 1]);
+            const float numer = static_cast<float>(sat) - grade.sats[static_cast<size_t>(index - 1)];
+            const float denom = grade.sats[static_cast<size_t>(index)] - grade.sats[static_cast<size_t>(index - 1)];
+            const float w = numer / denom;
+            const float om = 1.f - w;
             out.resize(cell);
-            for (size_t i = 0; i < cell; ++i) out[i] = static_cast<float>(lo[i] * (1.0 - w) + hi[i] * w);
+            for (size_t i = 0; i < cell; ++i) out[i] = lo[i] * om + hi[i] * w;
             return out;
         }
     }
@@ -345,461 +609,148 @@ std::vector<float> gradeDelta(const GradeCube &grade, double hue, double sat) {
     return out;
 }
 
-float tableTone(double percent, const std::string &space) {
-    cv::Mat encoded(1, 1, CV_32F, cv::Scalar(static_cast<float>(percent / 100.0)));
-    cv::Mat linear = decodeSpace(encoded, SRGB);
-    cv::Mat back = encodeSpace(linear, space);
-    return back.at<float>(0, 0);
+double tableTone(double percent, const std::string &space) {
+    const float encoded = static_cast<float>(percent / 100.0);
+    cv::Mat in(1, 1, CV_32F);
+    in.at<float>(0, 0) = encoded;
+    const cv::Mat linear = decodeSpace(in, SRGB);
+    cv::Mat back(1, 1, CV_32F);
+    back.at<float>(0, 0) = linear.at<float>(0, 0);
+    const cv::Mat encodedOut = encodeSpace(back, space);
+    return static_cast<double>(encodedOut.at<float>(0, 0));
 }
-
-struct Read {
-    enum class Kind { None, Gamma, Stretch };
-    Kind kind = Kind::None;
-    double gamma = 1;
-    double user[5]{};
-    double measured[5]{};
-};
 
 Read splitRead(const double *splits, const std::string &space) {
     Read read;
     if (splits[0] == kDefaultSplits[0] && splits[1] == kDefaultSplits[1] && splits[2] == kDefaultSplits[2]) return read;
     read.kind = Read::Kind::Stretch;
-    read.user[0] = 0;
-    read.measured[0] = 0;
+    read.user.push_back(0.0);
+    read.measured.push_back(0.0);
     for (int i = 0; i < 3; ++i) {
-        read.user[i + 1] = tableTone(splits[i], space);
-        read.measured[i + 1] = tableTone(kDefaultSplits[i], space);
+        read.user.push_back(tableTone(splits[i], space));
+        read.measured.push_back(tableTone(kDefaultSplits[i], space));
     }
-    read.user[4] = 1;
-    read.measured[4] = 1;
+    read.user.push_back(1.0);
+    read.measured.push_back(1.0);
     return read;
 }
 
-void applyRead(std::vector<float> &points, const Read &read) {
-    if (read.kind == Read::Kind::None) return;
-    if (read.kind == Read::Kind::Gamma) {
-        for (float &v : points) v = std::pow(std::min(1.f, std::max(0.f, v)), static_cast<float>(read.gamma));
+void applyRead(const std::vector<float> &points, const Read &read, std::vector<float> &out) {
+    if (read.kind == Read::Kind::None) {
+        out = points;
         return;
     }
-    for (float &v : points) {
-        const double x = v;
-        double y = read.measured[0];
-        if (x <= read.user[0]) y = read.measured[0];
-        else if (x >= read.user[4]) y = read.measured[4];
-        else {
-            int j = 0;
-            while (j + 1 < 5 && read.user[j + 1] <= x) ++j;
-            const double span = read.user[j + 1] - read.user[j];
-            const double t = span == 0 ? 0 : (x - read.user[j]) / span;
-            y = read.measured[j] + (read.measured[j + 1] - read.measured[j]) * t;
-        }
-        v = static_cast<float>(y);
+    out.resize(points.size());
+    if (read.kind == Read::Kind::Gamma) {
+        const float exponent = static_cast<float>(read.gamma);
+        for (size_t i = 0; i < points.size(); ++i) out[i] = std::pow(points[i], exponent);
+        return;
+    }
+    const size_t n = read.user.size();
+    for (size_t i = 0; i < points.size(); ++i) {
+        const double y = fpk::npy::interp(static_cast<double>(points[i]), read.user.data(), read.measured.data(), n);
+        out[i] = static_cast<float>(y);
     }
 }
 
-struct StepDelta {
-    std::vector<float> delta;
-    Read read;
-};
-
-std::string together(const std::string &key) {
-    for (const char *cal : kCalKeys)
-        if (key == cal) return "calibration";
-    for (const char *kind : kHslKinds)
-        for (const char *band : kHslBands) {
-            const std::string name = std::string(kind) + "Adjustment" + band;
-            if (key == name) return "hsl";
+std::optional<StepDelta> stageDelta(const Response &response, const Stage &stage) {
+    if (stage.kind == Stage::Kind::Grade) {
+        auto found = response.grades.find(stage.region);
+        if (found == response.grades.end()) return std::nullopt;
+        auto delta = gradeDelta(found->second, stage.hue, stage.sat);
+        if (!delta) return std::nullopt;
+        StepDelta step;
+        step.delta = std::move(*delta);
+        step.levels = found->second.levels;
+        if (stage.shift != 0.0) {
+            step.read.kind = Read::Kind::Gamma;
+            step.read.gamma = std::pow(2.0, -stage.shift);
         }
-    return {};
-}
-
-BakedLut *cacheGet(const std::string &key) {
-    for (auto &item : gCache)
-        if (item.first == key) return &item.second;
-    return nullptr;
-}
-
-void cachePut(const std::string &key, BakedLut lut) {
-    gCache.insert(gCache.begin(), {key, std::move(lut)});
-    if (static_cast<int>(gCache.size()) > kCache) gCache.pop_back();
-}
-
-}  // namespace
-
-ResponseView responseView() {
-    std::lock_guard<std::mutex> lock(gLock);
-    const Response *response = loadLocked();
-    ResponseView view;
-    if (!response) return view;
-    view.present = true;
-    view.space = response->space;
-    view.levels = response->levels;
-    return view;
-}
-
-const std::string &responseSpace() {
-    static const std::string kSrgb = "srgb";
-    std::lock_guard<std::mutex> lock(gLock);
-    const Response *response = loadLocked();
-    return response ? response->space : kSrgb;
-}
-
-void forgetResponse() {
-    std::lock_guard<std::mutex> lock(gLock);
-    gLoaded = false;
-    gResponse.reset();
-    gPresets.clear();
-    gPresetsLoaded = false;
-    gCache.clear();
-    forgetTuning();
-}
-
-std::string groupKey(const std::string &group, const std::vector<Stage> &stages, const std::map<std::string, CurvePoints> *curves) {
-    std::string shaped = "{}";
-    if (curves && !curves->empty()) {
-        std::vector<std::string> keys;
-        for (const auto &item : *curves) {
-            const bool identity = item.second.size() == 2 && item.second[0].first == 0.f && item.second[0].second == 0.f &&
-                                  item.second[1].first == 1.f && item.second[1].second == 1.f;
-            if (!identity) keys.push_back(item.first);
-        }
-        std::sort(keys.begin(), keys.end());
-        shaped = "{";
-        for (size_t i = 0; i < keys.size(); ++i) {
-            if (i) shaped += ", ";
-            shaped += fpk::editjson::quote(keys[i]) + ": [";
-            const auto &points = curves->at(keys[i]);
-            for (size_t p = 0; p < points.size(); ++p) {
-                if (p) shaped += ", ";
-                shaped += "[" + numJson(fpk::npy::pyRound(points[p].first, 4)) + ", " + numJson(fpk::npy::pyRound(points[p].second, 4)) + "]";
-            }
-            shaped += "]";
-        }
-        shaped += "}";
+        return step;
     }
-    return "[" + fpk::editjson::quote(group) + ", " + stagesJson(stages, true) + ", " + shaped + "]";
+    if (stage.kind != Stage::Kind::Slider) return std::nullopt;
+    double value = stage.value;
+    if (pictureTag(stage) == "reach") value *= stage.tagN;
+    auto found = response.sliders.find(stage.key);
+    if (found == response.sliders.end()) return std::nullopt;
+    auto delta = sliderDelta(found->second, value);
+    if (!delta) return std::nullopt;
+    StepDelta step;
+    step.delta = std::move(*delta);
+    step.levels = found->second.levels;
+    if (pictureTag(stage) == "pivot") {
+        step.read.kind = Read::Kind::Gamma;
+        step.read.gamma = std::pow(2.0, -stage.tagN);
+    } else if (stage.hasSplits && pictureTag(stage).empty()) {
+        step.read = splitRead(stage.splits, response.space);
+    }
+    return step;
 }
 
-std::vector<Stage> finishIdentity(const std::map<std::string, std::vector<double>> *regions, double blend, double balance, bool hasWheels,
-                                  double scale) {
-    std::vector<Stage> rows;
-    if (!hasWheels || !regions) return rows;
-    std::vector<std::string> names;
-    for (const auto &item : *regions) names.push_back(item.first);
-    std::sort(names.begin(), names.end());
-    for (const std::string &region : names) {
-        const auto &row = regions->at(region);
-        if (row.size() < 3) continue;
-        bool any = false;
-        for (size_t i = 1; i < row.size(); ++i)
-            if (row[i]) any = true;
-        if (!any) continue;
-        Stage stage;
-        stage.kind = Stage::Kind::Wheel;
-        stage.region = region;
-        stage.hue = value2(row[0] * 1.0);
-        stage.sat = value2(row[1] * scale);
-        stage.lum = value2(row[2] * scale);
-        rows.push_back(stage);
-    }
-    if (rows.empty()) return {};
-    Stage bal;
-    bal.kind = Stage::Kind::Balance;
-    bal.value = value2(balance * scale);
-    Stage blendStage;
-    blendStage.kind = Stage::Kind::Blend;
-    blendStage.value = value2(blend);
-    rows.push_back(bal);
-    rows.push_back(blendStage);
-    return rows;
-}
-
-std::optional<BakedLut> groupTable(const std::string &group, const std::vector<Stage> &stages,
-                                   const std::map<std::string, CurvePoints> *curves) {
-    if (stages.empty() && (!curves || curves->empty())) return std::nullopt;
-    const std::string key = groupKey(group, stages, curves);
-    std::lock_guard<std::mutex> lock(gLock);
-    const auto &tables = presetTables();
-    auto found = tables.find(key);
-    if (found == tables.end()) return std::nullopt;
-    const Response *response = loadLocked();
-    if (!response) return std::nullopt;
-    std::vector<float> table = found->second;
-    const int levels = response->levels;
-    const Stage *pivot = nullptr;
-    const Stage *reach = nullptr;
-    for (const Stage &stage : stages) {
-        if (!pivot && pictureTag(stage) == "pivot") pivot = &stage;
-        if (!reach && pictureTag(stage) == "reach") reach = &stage;
-    }
-    std::string cacheKey = std::string("preset\x1e") + key;
-    if (pivot) cacheKey += "\x1e" + stageJson(*pivot, false);
-    if (reach) cacheKey += "\x1e" + stageJson(*reach, false);
-    if (BakedLut *cached = cacheGet(cacheKey)) return *cached;
-    auto pointsOf = [&](const std::vector<float> &cube) {
-        return std::vector<float>(cube.begin(), cube.end());
-    };
-    if (pivot) {
-        auto slider = response->sliders.find(pivot->key);
-        if (slider != response->sliders.end()) {
-            std::vector<float> delta = sliderDelta(slider->second, pivot->value);
-            if (!delta.empty()) {
-                std::vector<float> gridPoints = grid(levels);
-                std::vector<float> shifted = gridPoints;
-                Read read;
-                read.kind = Read::Kind::Gamma;
-                read.gamma = std::pow(2.0, -pivot->tagN);
-                applyRead(shifted, read);
-                std::vector<float> a(gridPoints.size()), b(gridPoints.size());
-                sampleCube(delta.data(), levels, shifted.data(), static_cast<int>(shifted.size() / 3), a.data());
-                sampleCube(delta.data(), levels, gridPoints.data(), static_cast<int>(gridPoints.size() / 3), b.data());
-                for (size_t i = 0; i < table.size() && i < a.size(); ++i)
-                    table[i] = std::min(1.f, std::max(0.f, table[i] + a[i] - b[i]));
-            }
-        }
-    }
-    if (reach) {
-        auto slider = response->sliders.find(reach->key);
-        if (slider != response->sliders.end()) {
-            std::vector<float> full = sliderDelta(slider->second, reach->value);
-            std::vector<float> share = sliderDelta(slider->second, reach->value * reach->tagN);
-            if (!full.empty() && !share.empty()) {
-                std::vector<float> gridPoints = grid(levels);
-                std::vector<float> a(gridPoints.size()), b(gridPoints.size());
-                sampleCube(share.data(), levels, gridPoints.data(), static_cast<int>(gridPoints.size() / 3), a.data());
-                sampleCube(full.data(), levels, gridPoints.data(), static_cast<int>(gridPoints.size() / 3), b.data());
-                for (size_t i = 0; i < table.size() && i < a.size(); ++i)
-                    table[i] = std::min(1.f, std::max(0.f, table[i] + a[i] - b[i]));
-            }
-        }
-    }
-    (void)pointsOf;
-    BakedLut lut = asLut(table, levels);
-    cachePut(cacheKey, lut);
-    return lut;
-}
-
-std::optional<BakedLut> compose(const std::vector<Stage> &stages) {
-    std::lock_guard<std::mutex> lock(gLock);
-    const Response *response = loadLocked();
-    if (!response || stages.empty()) return std::nullopt;
-    const std::string cacheKey = stagesJson(stages, false);
-    if (BakedLut *cached = cacheGet(cacheKey)) return *cached;
+std::vector<std::vector<StepDelta>> deltasOf(const Response &response, const std::vector<Stage> &stages) {
     std::vector<std::vector<StepDelta>> steps;
     std::map<std::string, size_t> groups;
     for (const Stage &stage : stages) {
-        StepDelta step;
-        if (stage.kind == Stage::Kind::Grade) {
-            auto grade = response->grades.find(stage.region);
-            if (grade == response->grades.end()) continue;
-            step.delta = gradeDelta(grade->second, stage.hue, stage.sat);
-            if (step.delta.empty()) continue;
-            if (stage.shift) {
-                step.read.kind = Read::Kind::Gamma;
-                step.read.gamma = std::pow(2.0, -stage.shift);
-            }
-        } else if (stage.kind == Stage::Kind::Slider) {
-            double value = stage.value;
-            if (pictureTag(stage) == "reach") value *= stage.tagN;
-            auto slider = response->sliders.find(stage.key);
-            if (slider == response->sliders.end()) continue;
-            step.delta = sliderDelta(slider->second, value);
-            if (step.delta.empty()) continue;
-            if (pictureTag(stage) == "pivot") {
-                step.read.kind = Read::Kind::Gamma;
-                step.read.gamma = std::pow(2.0, -stage.tagN);
-            } else if (stage.hasSplits && pictureTag(stage).empty()) {
-                step.read = splitRead(stage.splits, response->space);
-            }
-        } else {
-            continue;
-        }
+        auto delta = stageDelta(response, stage);
+        if (!delta) continue;
         const std::string group = stage.kind == Stage::Kind::Slider ? together(stage.key) : std::string();
         if (group.empty()) {
-            steps.push_back({std::move(step)});
+            steps.push_back({std::move(*delta)});
         } else {
             auto slot = groups.find(group);
             if (slot == groups.end()) {
-                groups[group] = steps.size();
-                steps.push_back({std::move(step)});
+                groups.emplace(group, steps.size());
+                steps.push_back({std::move(*delta)});
             } else {
-                steps[slot->second].push_back(std::move(step));
+                steps[slot->second].push_back(std::move(*delta));
             }
         }
     }
-    if (steps.empty()) return std::nullopt;
-    const int levels = response->levels;
-    std::vector<float> points = grid(levels);
-    const int count = static_cast<int>(points.size() / 3);
-    for (const auto &step : steps) {
-        std::vector<float> sum(points.size(), 0.f);
-        for (const StepDelta &item : step) {
-            std::vector<float> read = points;
-            applyRead(read, item.read);
-            std::vector<float> sampled(points.size());
-            sampleCube(item.delta.data(), levels, read.data(), count, sampled.data());
-            for (size_t i = 0; i < sum.size(); ++i) sum[i] += sampled[i];
-        }
-        for (size_t i = 0; i < points.size(); ++i) points[i] = std::min(1.f, std::max(0.f, points[i] + sum[i]));
-    }
-    BakedLut lut = asLut(points, levels);
-    cachePut(cacheKey, lut);
-    return lut;
+    return steps;
 }
 
-std::vector<Stage> hslStages(const std::map<std::string, std::vector<double>> *hsl, double scale) {
-    std::vector<Stage> stages;
-    if (!hsl) return stages;
-    for (const char *band : kHslBands) {
-        std::string key = band;
-        for (char &c : key) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        auto row = hsl->find(key);
-        if (row == hsl->end() || row->second.size() < 3) continue;
-        for (int i = 0; i < 3; ++i) {
-            if (!row->second[i]) continue;
-            Stage stage;
-            stage.kind = Stage::Kind::Slider;
-            stage.key = std::string(kHslKinds[i]) + "Adjustment" + band;
-            stage.value = value2(row->second[i] * scale);
-            if (stage.value) stages.push_back(stage);
-        }
-    }
-    return stages;
+double tuneRequired(const Tune &fitted, const char *key) {
+    auto it = fitted.find(key);
+    if (it == fitted.end() || it->second.isList)
+        throw std::runtime_error(std::string("NOT-PORTED: local tuning has no number ") + key);
+    return it->second.number;
 }
 
-std::vector<Stage> lightStages(const std::map<std::string, double> &amount, const std::vector<double> *cal,
-                               const std::map<std::string, std::vector<double>> *hsl, double scale) {
-    auto get = [&](const char *name) {
-        auto it = amount.find(name);
-        return it == amount.end() ? 0.0 : it->second;
-    };
-    std::vector<Stage> stages;
-    const std::pair<const char *, double> rows[] = {
-        {"IncrementalTemperature", value2(get("warmth") * 100)},
-        {"IncrementalTint", value2(get("tint") * 100)},
-        {"Vibrance", value2(get("vibrance") * 100)},
-        {"Saturation", value2(get("saturation") * 100)},
-    };
-    for (const auto &row : rows) {
-        if (!row.second) continue;
-        Stage stage;
-        stage.key = row.first;
-        stage.value = row.second;
-        stages.push_back(stage);
-    }
-    if (cal) {
-        for (size_t i = 0; i < cal->size() && i < 7; ++i) {
-            const double v = value2((*cal)[i]);
-            if (!v) continue;
-            Stage stage;
-            stage.key = kCalKeys[i];
-            stage.value = v;
-            stages.push_back(stage);
-        }
-    }
-    for (Stage &stage : hslStages(hsl, scale)) stages.push_back(std::move(stage));
-    const double exposure = value2(get("exposure") * 5.0);
-    if (exposure) {
-        Stage stage;
-        stage.key = "Exposure2012";
-        stage.value = exposure;
-        stages.push_back(stage);
-    }
-    return stages;
-}
-
-namespace {
-
-double whitesReach(double *highlights) {
+double whitesReach(const double *highlights) {
     if (!highlights) return 1.0;
     const Tune &fitted = tuning().at("whites");
-    const double reach = 1.0 - (*highlights - tuneNumber(fitted, "reach_from", 1)) * tuneNumber(fitted, "reach_per", 0);
-    return fpk::npy::pyRound(std::min(1.0, std::max(tuneNumber(fitted, "reach_min", 0.4), reach)), 3);
+    const double reach = 1.0 - (*highlights - tuneRequired(fitted, "reach_from")) * tuneRequired(fitted, "reach_per");
+    return round(std::min(1.0, std::max(tuneRequired(fitted, "reach_min"), reach)), 3);
 }
 
-double contrastPivot(double *key) {
+double contrastPivot(const double *key) {
     if (!key) return 0.0;
     const Tune &fitted = tuning().at("contrast");
-    return fpk::npy::pyRound(tuneNumber(fitted, "pivot_shift", 0) + (*key - tuneNumber(fitted, "pivot_key", -2.5)) * tuneNumber(fitted, "pivot_per_stop", 0), 2);
+    return round(tuneRequired(fitted, "pivot_shift") + (*key - tuneRequired(fitted, "pivot_key")) * tuneRequired(fitted, "pivot_per_stop"), 2);
 }
-
-}  // namespace
-
-std::vector<Stage> toneStages(const std::map<std::string, double> &amount, const std::vector<int> *para, double *key, double *highlights) {
-    auto get = [&](const char *name) {
-        auto it = amount.find(name);
-        return it == amount.end() ? 0.0 : it->second;
-    };
-    std::vector<Stage> stages;
-    const double pivot = contrastPivot(key);
-    const double contrast = value2(get("contrast") * 100);
-    if (contrast) {
-        Stage stage;
-        stage.key = "Contrast2012";
-        stage.value = contrast;
-        if (pivot) {
-            stage.hasTag = true;
-            stage.tag = "pivot";
-            stage.tagN = pivot;
-        }
-        stages.push_back(stage);
-    }
-    const double whites = value2(get("whites") * 100);
-    if (whites) {
-        Stage stage;
-        stage.key = "Whites2012";
-        stage.value = whites;
-        const double reach = whites > 0 ? whitesReach(highlights) : 1.0;
-        if (reach != 1.0) {
-            stage.hasTag = true;
-            stage.tag = "reach";
-            stage.tagN = reach;
-        }
-        stages.push_back(stage);
-    }
-    const double blacks = value2(get("blacks") * 100);
-    if (blacks) {
-        Stage stage;
-        stage.key = "Blacks2012";
-        stage.value = blacks;
-        stages.push_back(stage);
-    }
-    if (para && para->size() >= 7) {
-        for (int i = 0; i < 4; ++i) {
-            const double v = value2((*para)[i]);
-            if (!v) continue;
-            Stage stage;
-            stage.key = kParaKeys[i];
-            stage.value = v;
-            stage.hasSplits = true;
-            for (int s = 0; s < 3; ++s) stage.splits[s] = static_cast<double>((*para)[4 + s]);
-            stages.push_back(stage);
-        }
-    }
-    return stages;
-}
-
-namespace {
 
 double regionShift(const std::string &region, double balance, double blend) {
-    if (region != "shadows" && region != "highlights") return 0;
+    if (region != "shadows" && region != "highlights") return 0.0;
     const Tune &fitted = tuning().at("grading");
-    double shift = 0;
-    if (balance) shift = balance / 100.0 * tuneNumber(fitted, balance > 0 ? "balance_up" : "balance_down", 0);
+    double shift = 0.0;
+    if (balance != 0.0) {
+        const char *which = balance > 0.0 ? "balance_up" : "balance_down";
+        shift = balance / 100.0 * tuneRequired(fitted, which);
+    }
     if (blend != 50.0) {
         const std::string side = region == "shadows" ? "shadow" : "highlight";
         const std::string direction = blend > 50.0 ? "up" : "down";
-        shift += (blend - 50.0) / 50.0 * tuneNumber(fitted, "blend_" + side + "_" + direction, 0);
+        shift += (blend - 50.0) / 50.0 * tuneRequired(fitted, ("blend_" + side + "_" + direction).c_str());
     }
     return shift;
 }
 
 double regionGain(const std::string &region, double blend) {
-    if ((region != "shadows" && region != "highlights") || blend == 50.0) return 1;
+    if ((region != "shadows" && region != "highlights") || blend == 50.0) return 1.0;
     const Tune &fitted = tuning().at("grading");
     const std::string side = region == "shadows" ? "shadow" : "highlight";
     const std::string direction = blend > 50.0 ? "up" : "down";
-    return std::max(0.0, 1.0 + std::fabs(blend - 50.0) / 50.0 * tuneNumber(fitted, "gain_" + side + "_" + direction, 0));
+    return std::max(0.0, 1.0 + std::fabs(blend - 50.0) / 50.0 * tuneRequired(fitted, ("gain_" + side + "_" + direction).c_str()));
 }
 
 const char *gradeRegion(const std::string &region) {
@@ -818,7 +769,365 @@ const char *gradeLum(const std::string &region) {
     return nullptr;
 }
 
+double amountOf(const std::map<std::string, double> &amount, const char *name) {
+    auto it = amount.find(name);
+    return it == amount.end() ? 0.0 : it->second;
+}
+
+void pushSlider(std::vector<Stage> &stages, const std::string &key, double value) {
+    const double rounded = round(value, 2);
+    if (rounded == 0.0) return;
+    Stage stage;
+    stage.kind = Stage::Kind::Slider;
+    stage.key = key;
+    stage.value = rounded;
+    stages.push_back(stage);
+}
+
+std::string lowerCopy(const char *text) {
+    std::string out = text;
+    for (char &c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+float percentile98(std::vector<float> values) {
+    if (values.empty()) throw std::runtime_error("picture_highlights: empty sample");
+    std::sort(values.begin(), values.end());
+    const double n = static_cast<double>(values.size());
+    const double quantiles = 98.0 / 100.0;
+    const double alpha = 1.0;
+    const double beta = 1.0;
+    const double idx = n * quantiles + (alpha + quantiles * (1.0 - alpha - beta)) - 1.0;
+    size_t lo = static_cast<size_t>(std::floor(idx));
+    if (lo >= values.size()) lo = values.size() - 1;
+    const size_t hi = std::min(lo + 1, values.size() - 1);
+    const double t = idx - static_cast<double>(lo);
+    const float a = values[lo];
+    const float b = values[hi];
+    const float diff = b - a;
+    if (t >= 0.5) return b - diff * static_cast<float>(1.0 - t);
+    return a + diff * static_cast<float>(t);
+}
+
+std::vector<float> linearLuma(const cv::Mat &srgb) {
+    if (srgb.type() != CV_32FC3) throw std::runtime_error("picture sample expects CV_32FC3 in 0..1");
+    const float threshold = static_cast<float>(0.04045);
+    const float div = static_cast<float>(12.92);
+    const float add = static_cast<float>(0.055);
+    const float scale = static_cast<float>(1.055);
+    const float exponent = static_cast<float>(2.4);
+    const float w0 = static_cast<float>(0.2126);
+    const float w1 = static_cast<float>(0.7152);
+    const float w2 = static_cast<float>(0.0722);
+    std::vector<float> luma;
+    for (int y = 0; y < srgb.rows; y += 8) {
+        const cv::Vec3f *row = srgb.ptr<cv::Vec3f>(y);
+        for (int x = 0; x < srgb.cols; x += 8) {
+            float linear[3];
+            for (int c = 0; c < 3; ++c) {
+                const float v = clip01(row[x][c]);
+                linear[c] = v <= threshold ? v / div : std::pow((v + add) / scale, exponent);
+            }
+            const float p0 = linear[0] * w0;
+            const float p1 = linear[1] * w1;
+            const float p2 = linear[2] * w2;
+            float value = p0;
+            value = value + p1;
+            value = value + p2;
+            luma.push_back(value);
+        }
+    }
+    return luma;
+}
+
+void adjustPreset(std::vector<float> &table, int levels, const Response &response, const Stage *pivot, const Stage *reach) {
+    const size_t n = table.size() / 3;
+    std::vector<float> points = grid(levels);
+    if (pivot) {
+        auto found = response.sliders.find(pivot->key);
+        if (found != response.sliders.end()) {
+            auto delta = sliderDelta(found->second, pivot->value);
+            if (delta) {
+                Read read;
+                read.kind = Read::Kind::Gamma;
+                read.gamma = std::pow(2.0, -pivot->tagN);
+                std::vector<float> shifted;
+                applyRead(points, read, shifted);
+                std::vector<float> a(points.size());
+                std::vector<float> b(points.size());
+                sampleCube(delta->data(), found->second.levels, shifted.data(), static_cast<int>(n), a.data());
+                sampleCube(delta->data(), found->second.levels, points.data(), static_cast<int>(n), b.data());
+                for (size_t i = 0; i < table.size(); ++i) table[i] = clip01(table[i] + (a[i] - b[i]));
+            }
+        }
+    }
+    if (reach) {
+        auto found = response.sliders.find(reach->key);
+        if (found != response.sliders.end()) {
+            auto full = sliderDelta(found->second, reach->value);
+            auto share = sliderDelta(found->second, reach->value * reach->tagN);
+            if (full && share) {
+                std::vector<float> a(points.size());
+                std::vector<float> b(points.size());
+                sampleCube(share->data(), found->second.levels, points.data(), static_cast<int>(n), a.data());
+                sampleCube(full->data(), found->second.levels, points.data(), static_cast<int>(n), b.data());
+                for (size_t i = 0; i < table.size(); ++i) table[i] = clip01((table[i] + a[i]) - b[i]);
+            }
+        }
+    }
+}
+
 }  // namespace
+
+ResponseView load() {
+    std::lock_guard<std::mutex> lock(gLock);
+    const auto &response = loadLocked();
+    ResponseView view;
+    if (!response) return view;
+    view.present = true;
+    view.space = response->space;
+    view.levels = response->levels;
+    return view;
+}
+
+std::string space() {
+    const ResponseView view = load();
+    return view.present ? view.space : "srgb";
+}
+
+void lrResponseForget() {
+    std::lock_guard<std::mutex> lock(gLock);
+    gLoaded = false;
+    gResponse.reset();
+    gPresetsLoaded = false;
+    gPresets.reset();
+    gCache.clear();
+}
+
+void forgetResponse() {
+    lrResponseForget();
+    forgetTuning();
+}
+
+std::string groupKey(const std::string &group, const std::vector<Stage> &stages, const std::map<std::string, CurvePoints> *curves) {
+    PyJson root = pyArray();
+    root.a.push_back(pyStr(group));
+    PyJson rows = pyArray();
+    for (const Stage &stage : stages) rows.a.push_back(stagePy(stage, true));
+    root.a.push_back(std::move(rows));
+    std::vector<std::pair<std::string, PyJson>> shaped;
+    if (curves) {
+        for (const auto &item : *curves) {
+            if (identityCurve(item.second)) continue;
+            PyJson points = pyArray();
+            for (const auto &point : item.second) {
+                PyJson pair = pyArray();
+                pair.a.push_back(pyFloat(round(point.first, 4)));
+                pair.a.push_back(pyFloat(round(point.second, 4)));
+                points.a.push_back(std::move(pair));
+            }
+            shaped.emplace_back(item.first, std::move(points));
+        }
+    }
+    root.a.push_back(pyObj(std::move(shaped)));
+    Dumps options;
+    options.sortKeys = true;
+    return dumps(root, options);
+}
+
+std::vector<Stage> finishIdentity(const std::map<std::string, std::vector<double>> *regions, double blend, double balance, bool hasWheels,
+                                  double scale) {
+    std::vector<Stage> rows;
+    if (!hasWheels || !regions) return rows;
+    for (const auto &item : *regions) {
+        const auto &row = item.second;
+        if (row.empty()) continue;
+        bool any = false;
+        for (size_t i = 1; i < row.size(); ++i)
+            if (row[i] != 0.0) any = true;
+        if (!any) continue;
+        if (row.size() != 3) throw std::runtime_error("NOT-PORTED: finish wheel row is not hue, sat, lum");
+        Stage stage;
+        stage.kind = Stage::Kind::Wheel;
+        stage.region = item.first;
+        stage.hue = round(row[0] * 1.0, 2);
+        stage.sat = round(row[1] * scale, 2);
+        stage.lum = round(row[2] * scale, 2);
+        rows.push_back(stage);
+    }
+    if (rows.empty()) return {};
+    Stage bal;
+    bal.kind = Stage::Kind::Balance;
+    bal.value = round(balance * scale, 2);
+    Stage blendStage;
+    blendStage.kind = Stage::Kind::Blend;
+    blendStage.value = round(blend, 2);
+    rows.push_back(bal);
+    rows.push_back(blendStage);
+    return rows;
+}
+
+std::optional<BakedLut> groupTable(const std::string &group, const std::vector<Stage> &stages,
+                                   const std::map<std::string, CurvePoints> *curves) {
+    if (stages.empty() && (curves == nullptr || curves->empty())) return std::nullopt;
+    const std::string key = groupKey(group, stages, curves);
+    const Stage *pivot = nullptr;
+    const Stage *reach = nullptr;
+    for (const Stage &stage : stages) {
+        if (!pivot && pictureTag(stage) == "pivot") pivot = &stage;
+        if (!reach && pictureTag(stage) == "reach") reach = &stage;
+    }
+    std::string cacheKey = std::string("preset\n") + key;
+    if (pivot) cacheKey += cacheKeyOf("\npivot", std::vector<Stage>{*pivot});
+    if (reach) cacheKey += cacheKeyOf("\nreach", std::vector<Stage>{*reach});
+    std::shared_ptr<const Response> response;
+    PresetTable table;
+    {
+        std::lock_guard<std::mutex> lock(gLock);
+        const auto &tables = presetTablesLocked();
+        auto found = tables->find(key);
+        if (found == tables->end()) return std::nullopt;
+        if (auto cached = cacheCopy(cacheKey, false)) return cached;
+        response = loadLocked();
+        table = found->second;
+    }
+    if (response && (pivot || reach)) adjustPreset(table.values, table.levels, *response, pivot, reach);
+    BakedLut lut = asLut(table.values, table.levels);
+    std::lock_guard<std::mutex> lock(gLock);
+    cachePut(cacheKey, lut);
+    return lut;
+}
+
+std::optional<BakedLut> compose(const std::vector<Stage> &stages) {
+    std::shared_ptr<const Response> response;
+    const std::string cacheKey = cacheKeyOf("compose", stages);
+    {
+        std::lock_guard<std::mutex> lock(gLock);
+        response = loadLocked();
+        if (!response || stages.empty()) return std::nullopt;
+        if (auto cached = cacheCopy(cacheKey, true)) return cached;
+    }
+    const auto steps = deltasOf(*response, stages);
+    if (steps.empty()) return std::nullopt;
+    const int levels = response->levels;
+    if (levels < 2) throw std::runtime_error("NOT-PORTED: lr_response levels < 2");
+    std::vector<float> points = grid(levels);
+    const int count = static_cast<int>(points.size() / 3);
+    for (const auto &step : steps) {
+        std::vector<float> sum;
+        for (const StepDelta &item : step) {
+            std::vector<float> read;
+            const float *src = points.data();
+            if (item.read.kind != Read::Kind::None) {
+                applyRead(points, item.read, read);
+                src = read.data();
+            }
+            std::vector<float> sampled(points.size());
+            sampleCube(item.delta.data(), item.levels, src, count, sampled.data());
+            if (sum.empty()) {
+                sum.resize(sampled.size());
+                for (size_t i = 0; i < sampled.size(); ++i) sum[i] = sampled[i] + 0.f;
+            } else {
+                for (size_t i = 0; i < sum.size(); ++i) sum[i] = sum[i] + sampled[i];
+            }
+        }
+        for (size_t i = 0; i < points.size(); ++i) points[i] = clip01(points[i] + sum[i]);
+    }
+    BakedLut lut = asLut(points, levels);
+    std::lock_guard<std::mutex> lock(gLock);
+    cachePut(cacheKey, lut);
+    return lut;
+}
+
+std::vector<Stage> hslStages(const std::map<std::string, std::vector<double>> *hsl, double scale) {
+    std::vector<Stage> stages;
+    if (!hsl) return stages;
+    for (const char *band : kHslBands) {
+        auto row = hsl->find(lowerCopy(band));
+        if (row == hsl->end() || row->second.empty()) continue;
+        const int n = std::min(3, static_cast<int>(row->second.size()));
+        for (int i = 0; i < n; ++i) {
+            const double raw = row->second[static_cast<size_t>(i)];
+            if (raw == 0.0) continue;
+            Stage stage;
+            stage.key = std::string(kHslKinds[i]) + "Adjustment" + band;
+            stage.value = round(raw * scale, 2);
+            stages.push_back(stage);
+        }
+    }
+    return stages;
+}
+
+std::vector<Stage> lightStages(const std::map<std::string, double> &amount, const std::vector<double> *cal,
+                               const std::map<std::string, std::vector<double>> *hsl, double scale) {
+    std::vector<Stage> stages;
+    pushSlider(stages, "IncrementalTemperature", amountOf(amount, "warmth") * 100.0);
+    pushSlider(stages, "IncrementalTint", amountOf(amount, "tint") * 100.0);
+    pushSlider(stages, "Vibrance", amountOf(amount, "vibrance") * 100.0);
+    pushSlider(stages, "Saturation", amountOf(amount, "saturation") * 100.0);
+    if (cal && !cal->empty()) {
+        const size_t n = std::min(cal->size(), static_cast<size_t>(7));
+        for (size_t i = 0; i < n; ++i) pushSlider(stages, kCalKeys[i], (*cal)[i]);
+    }
+    for (Stage &stage : hslStages(hsl, scale))
+        if (stage.value != 0.0) stages.push_back(std::move(stage));
+    pushSlider(stages, "Exposure2012", amountOf(amount, "exposure") * 5.0);
+    return stages;
+}
+
+std::vector<Stage> toneStages(const std::map<std::string, double> &amount, const std::vector<int> *para, double *key, double *highlights) {
+    std::vector<Stage> stages;
+    const double pivot = contrastPivot(key);
+    const double contrast = round(amountOf(amount, "contrast") * 100.0, 2);
+    if (contrast != 0.0) {
+        Stage stage;
+        stage.key = "Contrast2012";
+        stage.value = contrast;
+        if (pivot != 0.0) {
+            stage.hasTag = true;
+            stage.tag = "pivot";
+            stage.tagN = pivot;
+        }
+        stages.push_back(stage);
+    }
+    const double whites = round(amountOf(amount, "whites") * 100.0, 2);
+    if (whites != 0.0) {
+        Stage stage;
+        stage.key = "Whites2012";
+        stage.value = whites;
+        const double reach = whites > 0.0 ? whitesReach(highlights) : 1.0;
+        if (reach != 1.0) {
+            stage.hasTag = true;
+            stage.tag = "reach";
+            stage.tagN = reach;
+        }
+        stages.push_back(stage);
+    }
+    const double blacks = round(amountOf(amount, "blacks") * 100.0, 2);
+    if (blacks != 0.0) {
+        Stage stage;
+        stage.key = "Blacks2012";
+        stage.value = blacks;
+        stages.push_back(stage);
+    }
+    if (para && !para->empty()) {
+        if (para->size() < 7) throw std::runtime_error("NOT-PORTED: parametric row is not 4 sliders and 3 splits");
+        const double splits[3] = {static_cast<double>((*para)[4]), static_cast<double>((*para)[5]), static_cast<double>((*para)[6])};
+        for (int i = 0; i < 4; ++i) {
+            const double value = round(static_cast<double>((*para)[i]), 2);
+            if (value == 0.0) continue;
+            Stage stage;
+            stage.key = kParaKeys[i];
+            stage.value = value;
+            stage.hasSplits = true;
+            stage.splits[0] = splits[0];
+            stage.splits[1] = splits[1];
+            stage.splits[2] = splits[2];
+            stages.push_back(stage);
+        }
+    }
+    return stages;
+}
 
 std::vector<Stage> colourStages(const std::map<std::string, double> &,
                                 const std::vector<std::pair<std::string, std::vector<double>>> *regions, double blend,
@@ -827,68 +1136,51 @@ std::vector<Stage> colourStages(const std::map<std::string, double> &,
     if (!hasWheels || !regions) return stages;
     for (const auto &item : *regions) {
         const char *name = gradeRegion(item.first);
-        if (!name || item.second.size() < 3) continue;
+        if (!name || item.second.empty()) continue;
+        if (item.second.size() != 3) throw std::runtime_error("NOT-PORTED: colour wheel row is not hue, sat, lum");
         const auto &row = item.second;
-        if (row[1]) {
+        if (row[1] != 0.0) {
             const double shift = regionShift(item.first, balance * scale, blend);
             Stage stage;
             stage.kind = Stage::Kind::Grade;
             stage.key = "grade";
             stage.region = name;
-            stage.hue = value2(row[0]);
-            stage.sat = value2(row[1] * scale * regionGain(item.first, blend));
-            stage.shift = fpk::npy::pyRound(shift, 4);
+            stage.hue = round(row[0], 2);
+            stage.sat = round(row[1] * scale * regionGain(item.first, blend), 2);
+            stage.shift = round(shift, 4);
             stages.push_back(stage);
         }
-        if (row[2]) {
+        if (row[2] != 0.0) {
+            const char *lum = gradeLum(item.first);
+            if (!lum) continue;
             Stage stage;
-            stage.key = gradeLum(item.first);
-            stage.value = value2(row[2] * scale);
-            if (stage.value) stages.push_back(stage);
+            stage.key = lum;
+            stage.value = round(row[2] * scale, 2);
+            if (stage.value != 0.0) stages.push_back(stage);
         }
     }
     return stages;
 }
 
-namespace {
-
-void luminanceSample(const cv::Mat &srgb, std::vector<float> &out) {
-    for (int y = 0; y < srgb.rows; y += 8) {
-        const cv::Vec3f *row = srgb.ptr<cv::Vec3f>(y);
-        for (int x = 0; x < srgb.cols; x += 8) {
-            float sample[3];
-            for (int c = 0; c < 3; ++c) sample[c] = std::min(1.f, std::max(0.f, row[x][c]));
-            float linear[3];
-            for (int c = 0; c < 3; ++c)
-                linear[c] = sample[c] <= 0.04045f ? sample[c] / 12.92f : std::pow((sample[c] + 0.055f) / 1.055f, 2.4f);
-            out.push_back(linear[0] * 0.2126f + linear[1] * 0.7152f + linear[2] * 0.0722f);
-        }
-    }
-}
-
-}  // namespace
-
 double pictureKey(const cv::Mat &srgb, double exposure) {
-    std::vector<float> luma;
-    luminanceSample(srgb, luma);
-    if (luma.empty()) return exposure;
+    const std::vector<float> luma = linearLuma(srgb);
+    if (luma.empty()) return std::numeric_limits<double>::quiet_NaN() + exposure;
+    const float bias = static_cast<float>(1.0 / 256.0);
     std::vector<float> logs(luma.size());
-    for (size_t i = 0; i < luma.size(); ++i) logs[i] = std::log2(luma[i] + 1.f / 256.f);
+    for (size_t i = 0; i < luma.size(); ++i) logs[i] = std::log2(luma[i] + bias);
     return static_cast<double>(fpk::npy::meanF32(logs)) + exposure;
 }
 
 double pictureHighlights(const cv::Mat &srgb, double exposure) {
-    std::vector<float> luma;
-    luminanceSample(srgb, luma);
-    if (luma.empty()) return 0.f;
-    std::vector<double> wide(luma.begin(), luma.end());
-    const double pct = fpk::npy::percentile(wide, 98.0);
-    return static_cast<float>(std::min(1.0, pct * std::pow(2.0, static_cast<double>(exposure))));
+    const float pct = percentile98(linearLuma(srgb));
+    const float prod = pct * static_cast<float>(std::pow(2.0, exposure));
+    if (!(prod < 1.f)) return 1.0;
+    return static_cast<double>(prod);
 }
 
 bool handles(const std::vector<Stage> &stages) {
     std::lock_guard<std::mutex> lock(gLock);
-    const Response *response = loadLocked();
+    const auto &response = loadLocked();
     if (!response) return false;
     for (const Stage &stage : stages) {
         if (stage.kind == Stage::Kind::Grade) {

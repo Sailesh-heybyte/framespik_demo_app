@@ -1,6 +1,7 @@
 // Camera Raw crs: fields, shared by presets, profiles and the XMP writer.
 #pragma once
 
+#include <cstddef>
 #include <map>
 #include <string>
 #include <utility>
@@ -69,15 +70,27 @@ inline constexpr const char *kHslCrs[] = {"Red", "Orange", "Yellow", "Green", "A
 inline constexpr const char *kCurveKeys[] = {"luma", "red", "green", "blue"};
 inline constexpr const char *kCurveCrs[] = {"ToneCurvePV2012", "ToneCurvePV2012Red", "ToneCurvePV2012Green", "ToneCurvePV2012Blue"};
 
+// Point curves keep the order Python dicts keep: CURVE_NAMES, or the order a Lua file wrote them.
+using CurvePairs = std::vector<std::pair<int, int>>;
+using CurveMap = std::vector<std::pair<std::string, CurvePairs>>;
+
+// html.unescape, str.strip, and re.sub(r'\s+', ' ', text).strip().
+std::string htmlUnescape(const std::string &text);
+std::string pyStrip(const std::string &text);
+std::string pyFold(const std::string &text);
+std::string pyCollapseSpace(const std::string &text);
+std::string pyFirstChars(const std::string &text, std::size_t count);
+// Path.read_text newlines: CR LF and lone CR become LF.
+std::string pythonText(const std::string &raw);
+
 double crsAmount(const std::string &text);
 std::map<std::string, std::string> crsAttributes(const std::string &tag);
 std::string crsDescriptionTag(const std::string &content);
-std::map<std::string, std::vector<std::pair<int, int>>> curvePairs(const std::string &body);
-fpk::editjson::Json panelFromFields(const std::map<std::string, std::string> &found,
-                                    const std::map<std::string, std::vector<std::pair<int, int>>> &curves);
+CurveMap curvePairs(const std::string &body);
+fpk::editjson::Json panelFromFields(const std::map<std::string, std::string> &found, const CurveMap &curves);
 struct PacketParts {
     std::map<std::string, std::string> fields;
-    std::map<std::string, std::vector<std::pair<int, int>>> curves;
+    CurveMap curves;
     fpk::editjson::Json look;
 };
 PacketParts readPacket(const std::string &content);

@@ -78,7 +78,8 @@ neutral defaults, exactly as a fresh desktop install does.
 
 ## Editing self-test (skeleton)
 
-`EDIT_CALLGRAPH.md` is the desktop v5.0.3 order. `fpk_probe edit-selftest <inputDir> <outDir>`
+`EDIT_CALLGRAPH.md` is the desktop v5.0.3 order. Step 1 (`compare_edit_step1.py`) checks
+preset panel JSON, `working_space`, and curve tables. `fpk_probe edit-selftest <inputDir> <outDir>`
 and `FpkNative.editSelfTest` (debug builds only) write `manifest.json` and do not render.
 `golden_edit.py` writes the desktop case list the same way. `compare_device.py` prints
 `TOTAL differences: NOT RUN` until both sides have actually rendered.

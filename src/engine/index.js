@@ -4,6 +4,7 @@ import { useReceiverStore } from '../store/useReceiverStore';
 import { useEventsStore } from '../store/useEventsStore';
 import { useCullStore } from '../store/useCullStore';
 import { engineLevel, eyesChecked } from '../cull/desktopRules';
+import { colorEngineStrength } from '../edit/desktopEditRules';
 
 /*
  * The only door from screens to the native photo engine.
@@ -255,14 +256,34 @@ export async function setCullDecision(imageId, change) {
   return cull().session;
 }
 
-export async function startAutoEdit(strength = 'M', scope = 'keepers', paths = []) {
+// Desktop COLOR_STRENGTHS ids are H/M/L. colorEngineStrength maps those to high/medium/low.
+// A caller that already passed the engine word (AutoButton) keeps it: 'high' is not an id.
+function autoEngineStrength(value) {
+  if (value === 'high' || value === 'medium' || value === 'low') return value;
+  return colorEngineStrength(value);
+}
+
+// Desktop startAutoEvent / autoEditSettings send style natural or bw. Anything else is natural.
+function autoStyle(value) {
+  return value === 'bw' ? 'bw' : 'natural';
+}
+
+export async function startAutoEdit(strength = 'M', scope = 'keepers', paths = [], style = 'natural') {
+  const engineStrength = autoEngineStrength(strength);
+  const look = autoStyle(style);
   cull().setEdit({ strength, scope, status: 'running', error: '' });
   if (!hasNativeCull()) {
     cull().setEdit({ status: 'error', error: 'Editing is not in this build of the app.' });
     return cull().edit;
   }
   try {
-    cull().setEdit(JSON.parse(await C3Engine.startAutoEdit(JSON.stringify({ strength, scope, paths }))));
+    cull().setEdit(
+      JSON.parse(
+        await C3Engine.startAutoEdit(
+          JSON.stringify({ strength: engineStrength, scope, paths, style: look }),
+        ),
+      ),
+    );
   } catch (e) {
     cull().setEdit({ status: 'error', error: e?.message || '' });
   }

@@ -9,6 +9,11 @@ matrices come from importing the desktop's ``adobe_tables`` module.
 Blob: magic ``FPKEDIT\\0``, uint32 version 1, uint16 + utf-8 desktop version,
 SHA-256 of the entry section, uint32 count, then entries
 (uint16 name, uint8 dtype, uint8 ndim, uint64 shape[ndim], uint64 nbytes, bytes).
+
+Numeric payloads are ``np.ascontiguousarray(array).tobytes()``. ``neutral`` is
+not stored: no 5.0.3 reader indexes it. Unicode is UTF-8 length-prefixed
+``str(item)``, not the npz UTF-32 payload. ``ascontiguousarray`` on a 0-d
+unicode scalar yields shape ``(1,)``.
 """
 from __future__ import annotations
 
@@ -112,6 +117,142 @@ static const uint32_t FPK_TO_SRGB[][9] = {{
 static const int FPK_COLOR_SPACE_COUNT = {len(FROM_SRGB)};
 '''
     inc.write_text(text, encoding='utf-8', newline='\n')
+
+
+def read_edit_blob(path) -> dict:
+    """Parse a blob. ``entries`` maps a name to ``(dtype code, shape, body)``."""
+    data = Path(path).read_bytes()
+    if data[:8] != MAGIC:
+        raise ValueError('edit-data blob has the wrong magic')
+    off = 8
+    version = struct.unpack_from('<I', data, off)[0]
+    off += 4
+    if version != VERSION:
+        raise ValueError(f'edit-data blob version {version}')
+    name_len = struct.unpack_from('<H', data, off)[0]
+    off += 2
+    desktop = data[off:off + name_len].decode('utf-8')
+    off += name_len
+    digest = data[off:off + 32]
+    off += 32
+    section = data[off:]
+    if hashlib.sha256(section).digest() != digest:
+        raise ValueError('edit-data blob sha256 does not match the entry section')
+    count = struct.unpack_from('<I', section, 0)[0]
+    at = 4
+    entries = {}
+    for _ in range(count):
+        name_len = struct.unpack_from('<H', section, at)[0]
+        at += 2
+        name = section[at:at + name_len].decode('utf-8')
+        at += name_len
+        code = section[at]
+        ndim = section[at + 1]
+        at += 2
+        shape = struct.unpack_from('<' + 'Q' * ndim, section, at) if ndim else ()
+        at += 8 * ndim
+        nbytes = struct.unpack_from('<Q', section, at)[0]
+        at += 8
+        body = section[at:at + nbytes]
+        at += nbytes
+        entries[name] = (code, shape, body)
+    if at != len(section):
+        raise ValueError('edit-data blob did not end on an entry boundary')
+    return {'desktop': desktop, 'sha256': digest.hex(), 'size': len(data), 'count': count, 'entries': entries}
+
+
+def _utf8_strings(body: bytes) -> list[str]:
+    items = []
+    at = 0
+    while at + 4 <= len(body):
+        n = struct.unpack_from('<I', body, at)[0]
+        at += 4
+        if at + n > len(body):
+            raise ValueError('string list is truncated')
+        items.append(body[at:at + n].decode('utf-8'))
+        at += n
+    if at != len(body):
+        raise ValueError('string list did not consume its body')
+    return items
+
+
+def check_lightroom_bytes(blob_path, data_dir) -> tuple[list[str], dict]:
+    """Compare blob bodies to the desktop npz files.
+
+    Numeric bodies must equal ``tobytes()`` of the contiguous array. Unicode
+    must equal ``str(item)`` as UTF-8 length-prefixed strings. Returns the
+    difference lines and a small info dict (size, sha256, numeric_ok).
+    """
+    parsed = read_edit_blob(blob_path)
+    entries = parsed['entries']
+    diffs = []
+    data_dir = Path(data_dir)
+    lightroom_ok = 0
+    preset_ok = 0
+    for npz_name in ('lightroom_response.npz', 'preset_tables.npz'):
+        with np.load(data_dir / npz_name, allow_pickle=True) as blob:
+            if npz_name.startswith('lightroom') and 'neutral' in entries:
+                diffs.append('neutral is in the blob; gen skips it')
+            for key in blob.files:
+                if key == 'neutral':
+                    continue
+                if key not in entries:
+                    diffs.append(f'{key}: missing from edit-data.bin')
+                    continue
+                code, shape, body = entries[key]
+                array = np.ascontiguousarray(np.asarray(blob[key]))
+                if array.dtype.kind in ('U', 'S', 'O'):
+                    try:
+                        got = _utf8_strings(body)
+                    except ValueError as exc:
+                        diffs.append(f'{key}: {exc}')
+                        continue
+                    expect = [str(item) for item in array.reshape(-1)]
+                    if got != expect:
+                        diffs.append(f'{key}: text differs')
+                    if tuple(shape) != tuple(array.shape):
+                        diffs.append(f'{key}: shape {tuple(shape)} != {tuple(array.shape)}')
+                    if code != 9:
+                        diffs.append(f'{key}: dtype code {code} is not a string list')
+                    continue
+                expect_code = DTYPE.get(array.dtype)
+                if expect_code is None:
+                    diffs.append(f'{key}: dtype {array.dtype} is not in the blob')
+                    continue
+                raw = array.tobytes()
+                if body != raw:
+                    diffs.append(f'{key}: payload {len(body)} bytes != npz tobytes {len(raw)}')
+                elif npz_name.startswith('lightroom'):
+                    lightroom_ok += 1
+                else:
+                    preset_ok += 1
+                if tuple(shape) != tuple(array.shape):
+                    diffs.append(f'{key}: shape {tuple(shape)} != {tuple(array.shape)}')
+                if code != expect_code:
+                    diffs.append(f'{key}: dtype code {code} != {expect_code}')
+    tuning_path = data_dir / 'local_tuning.json'
+    tuning = entries.get('local_tuning.json')
+    if tuning is None or tuning[2] != tuning_path.read_bytes():
+        diffs.append('local_tuning.json bytes differ')
+    presets = data_dir / 'presets'
+    if presets.is_dir():
+        for path in sorted(presets.iterdir(), key=lambda item: item.name.lower()):
+            if path.suffix.lower() not in ('.xmp', '.json', '.lrtemplate'):
+                continue
+            name = f'preset/{path.name}'
+            got = entries.get(name)
+            if got is None or got[2] != path.read_bytes():
+                diffs.append(f'{name}: bytes differ')
+    info = {
+        'desktop': parsed['desktop'],
+        'sha256': parsed['sha256'],
+        'size': parsed['size'],
+        'count': parsed['count'],
+        'lightroom_ok': lightroom_ok,
+        'preset_ok': preset_ok,
+        'neutral_omitted': 'neutral' not in entries,
+    }
+    return diffs, info
 
 
 def main() -> None:

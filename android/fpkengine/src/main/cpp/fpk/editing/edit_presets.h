@@ -14,5 +14,7 @@ public:
 
 fpk::editjson::Json builtInPresets();
 fpk::editjson::Json presetFromFile(const std::string &filePath);
+// name, values, and Kelvin (temperature/tint null when the preset has none). Panel JSON for step 1.
+std::string presetPanelJson(const std::string &filePath);
 
 }  // namespace fpk::edit

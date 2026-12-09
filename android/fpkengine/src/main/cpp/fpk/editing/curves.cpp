@@ -61,20 +61,20 @@ std::map<std::string, CurvePoints> parseCurve(const std::string &text) {
             if (name == channel) known = true;
         if (!known) continue;
         const std::string nums = part.substr(colon + 1);
-        std::vector<float> values;
+        std::vector<double> values;
         std::stringstream pieces(nums);
         std::string piece;
         while (std::getline(pieces, piece, ',')) {
             try {
                 size_t used = 0;
-                const float v = std::stof(piece, &used);
+                const double v = std::stod(piece, &used);
                 if (used) values.push_back(v);
             } catch (...) {
             }
         }
         CurvePoints points;
         for (size_t i = 0; i + 1 < values.size(); i += 2)
-            points.emplace_back(std::min(1.f, std::max(0.f, values[i])), std::min(1.f, std::max(0.f, values[i + 1])));
+            points.emplace_back(std::min(1.0, std::max(0.0, values[i])), std::min(1.0, std::max(0.0, values[i + 1])));
         if (points.size() >= 2) {
             std::sort(points.begin(), points.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
             found[name] = std::move(points);
@@ -86,7 +86,7 @@ std::map<std::string, CurvePoints> parseCurve(const std::string &text) {
 bool curveIsIdentity(const CurvePoints &points) {
     if (points.empty()) return true;
     for (const auto &point : points)
-        if (std::fabs(point.second - point.first) >= 0.004f) return false;
+        if (std::fabs(point.second - point.first) >= 0.004) return false;
     return true;
 }
 
@@ -128,9 +128,28 @@ std::vector<double> splineSlopes(const std::vector<double> &xs, const std::vecto
     return slopes;
 }
 
+namespace {
+
+// np.linspace(0, 1, size): start + i*step, and the last sample is exactly 1.
+std::vector<double> linspace01(int size) {
+    std::vector<double> ramp(static_cast<size_t>(std::max(size, 0)));
+    if (size <= 1) {
+        if (size == 1) ramp[0] = 0.0;
+        return ramp;
+    }
+    const double step = 1.0 / static_cast<double>(size - 1);
+    for (int i = 0; i < size; ++i) ramp[static_cast<size_t>(i)] = static_cast<double>(i) * step;
+    ramp.back() = 1.0;
+    return ramp;
+}
+
+}  // namespace
+
 std::vector<float> splineTable(const CurvePoints &points, int size) {
+    std::vector<std::pair<double, double>> ordered(points.begin(), points.end());
+    std::stable_sort(ordered.begin(), ordered.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
     std::vector<double> xs, ys;
-    for (const auto &point : points) {
+    for (const auto &point : ordered) {
         const double x = point.first, y = point.second;
         if (!xs.empty() && x - xs.back() <= 1e-6) {
             ys.back() = y;
@@ -139,31 +158,33 @@ std::vector<float> splineTable(const CurvePoints &points, int size) {
         xs.push_back(x);
         ys.push_back(y);
     }
-    std::vector<float> ramp(size);
+    const std::vector<double> ramp = linspace01(size);
+    std::vector<float> table(ramp.size());
     if (xs.size() < 2) {
-        for (int i = 0; i < size; ++i) ramp[i] = size == 1 ? 0.f : static_cast<float>(static_cast<double>(i) / (size - 1));
-        return ramp;
+        for (size_t i = 0; i < ramp.size(); ++i) table[i] = static_cast<float>(ramp[i]);
+        return table;
     }
     const std::vector<double> slopes = splineSlopes(xs, ys);
-    for (int i = 0; i < size; ++i) {
-        const double t = size == 1 ? 0.0 : static_cast<double>(i) / (size - 1);
-        size_t segment = 1;
-        while (segment < xs.size() && xs[segment] < t) ++segment;
-        if (segment >= xs.size()) segment = xs.size() - 1;
+    const int count = static_cast<int>(xs.size());
+    for (size_t i = 0; i < ramp.size(); ++i) {
+        const double t = ramp[i];
+        int segment = 1;
+        while (segment < count && xs[static_cast<size_t>(segment)] < t) ++segment;
+        if (segment >= count) segment = count - 1;
         if (segment < 1) segment = 1;
-        const double x0 = xs[segment - 1], x1 = xs[segment];
-        const double y0 = ys[segment - 1], y1 = ys[segment];
-        const double s0 = slopes[segment - 1], s1 = slopes[segment];
+        const double x0 = xs[static_cast<size_t>(segment - 1)], x1 = xs[static_cast<size_t>(segment)];
+        const double y0 = ys[static_cast<size_t>(segment - 1)], y1 = ys[static_cast<size_t>(segment)];
+        const double s0 = slopes[static_cast<size_t>(segment - 1)], s1 = slopes[static_cast<size_t>(segment)];
         const double width = x1 - x0;
         const double after = (t - x0) / width;
         const double before = (x1 - t) / width;
         double value = (y0 * (2.0 - before + after) + s0 * width * after) * (before * before) +
                        (y1 * (2.0 - after + before) - s1 * width * before) * (after * after);
-        if (t <= xs.front()) value = ys.front();
         if (t >= xs.back()) value = ys.back();
-        ramp[i] = static_cast<float>(std::min(1.0, std::max(0.0, value)));
+        if (t <= xs.front()) value = ys.front();
+        table[i] = static_cast<float>(std::min(1.0, std::max(0.0, value)));
     }
-    return ramp;
+    return table;
 }
 
 CurvePoints parametricPoints(const std::vector<int> &values) {
@@ -178,15 +199,15 @@ CurvePoints parametricPoints(const std::vector<int> &values) {
     const double edges[5] = {0.0, splits[0], splits[1], splits[2], 1.0};
     const int amounts[4] = {values[0], values[1], values[2], values[3]};
     CurvePoints points;
-    points.emplace_back(0.f, 0.f);
+    points.emplace_back(0.0, 0.0);
     for (int index = 0; index < 4; ++index) {
         const double center = (edges[index] + edges[index + 1]) / 2.0;
         const double room = std::min(center, 1.0 - center);
         const double reach = std::min(0.1, room * 0.6);
         const int amount = std::max(-100, std::min(100, amounts[index]));
-        points.emplace_back(static_cast<float>(center), static_cast<float>(center + amount / 100.0 * reach));
+        points.emplace_back(center, center + amount / 100.0 * reach);
     }
-    points.emplace_back(1.f, 1.f);
+    points.emplace_back(1.0, 1.0);
     return points;
 }
 

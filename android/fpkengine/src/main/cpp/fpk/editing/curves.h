@@ -12,7 +12,8 @@ namespace fpk::edit {
 
 constexpr int TABLE_SIZE = 2048;
 
-using CurvePoints = std::vector<std::pair<float, float>>;
+// Python floats. spline_table keeps these in double and casts the table to float32 once.
+using CurvePoints = std::vector<std::pair<double, double>>;
 
 std::map<std::string, CurvePoints> parseCurve(const std::string &text);
 bool curveIsIdentity(const CurvePoints &points);

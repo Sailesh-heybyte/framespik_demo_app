@@ -1,4 +1,7 @@
+import editCopy from './en.edit';
+
 // Every visible string (English only).
+// Edit-screen copy is merged last from en.edit.js. EDIT_ENABLED stays in that file, false.
 export default {
   appName: 'Framespik C³',
   appLine: 'Send photos from camera to cloud using your phone',
@@ -201,4 +204,5 @@ export default {
   editAfterEmpty: 'Run auto colour to see the developed preview.',
   editStrip: '{count} in queue',
   editNoQueue: 'Cull first, or receive photos, to build an edit queue.',
+  ...editCopy,
 };

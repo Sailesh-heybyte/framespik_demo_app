@@ -27,15 +27,35 @@
 //   fpk_probe app <modelsDir> <recordsDir> <optionsJson> <photo>...   → cullSession via saved records
 //   fpk_probe normcrop <rgb.px> <x1 y1 ... x5 y5> <out.px>       → face_align.norm_crop (112)
 //   fpk_probe edit-selftest <inputDir> <outDir>                  → case list only, no pixels
+//   fpk_probe edit-preset <file.xmp>                             → panel JSON
+//   fpk_probe edit-space                                         → working_space float32 bits, little-endian hex
+//   fpk_probe edit-curve <text>                                  → spline tables as little-endian hex, or para:s,d,l,h,ss,ms,hs
+//   fpk_probe edit-xmp <panel.json> <photo>                      → sidecar packet
+//   fpk_probe edit-jpegxmp read <jpeg> | pad <packet> | fit <packet>
+//   fpk_probe edit-event peers|scene|balance|skin|finish ...
+//   fpk_probe edit-style residual|suggest ...
+//   fpk_probe edit-raw <photo>                                   → NOT-PORTED until camera_raw is translated
+//   fpk_probe edit-matte                                         → NOT-PORTED until portrait.detect_faces exists
+//   fpk_probe edit-corrected                                     → NOT-PORTED until write_corrected exists
+//   fpk_probe edit-open <photo> <out.px>                         → edit_source.open_for_edit
+//   fpk_probe edit-dehaze <edit-data.bin> <out.f32>              → local_ops.dehaze on a fixed 8x8
+//   fpk_probe edit-compose <edit-data.bin> <stages.json> <out.f32>
+//   fpk_probe edit-grade <edit-data.bin> <photo> <panel.json> <out.px>
 //
 // A .px file is "<width> <height> <channels>\n" then the packed pixels.
+#include <algorithm>
+#include <cctype>
 #include <cinttypes>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
 #include <sstream>
 #include <string>
+
+#include "probes/registry.h"
 
 #include "diagnostics.h"
 #include "embed.h"
@@ -53,6 +73,14 @@
 #include "open_image.h"
 #include "pil_image.h"
 #include "edit_api.h"
+#include "edit_source.h"
+#include "grade.h"
+#include "local_ops.h"
+#include "event_memory.h"
+#include "style_memory.h"
+#include "jpeg_xmp.h"
+#include "json_util.h"
+#include "json_dump.h"
 
 using namespace fpk::img;
 
@@ -88,6 +116,44 @@ Filter filterOf(const std::string &name) {
 std::vector<uint8_t> readAll(const std::string &path) {
     std::ifstream in(path, std::ios::binary);
     return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+// spaceProbe / curveProbe print each float with %08x of its IEEE word, which is
+// the bytes in big-endian order. Compare scripts read struct.pack('<f').hex().
+std::string littleEndianFloatText(const std::string &text) {
+    std::string out;
+    out.reserve(text.size());
+    std::size_t start = 0;
+    while (start < text.size()) {
+        std::size_t nl = text.find('\n', start);
+        if (nl == std::string::npos) nl = text.size();
+        const std::string line = text.substr(start, nl - start);
+        const auto space = line.find(' ');
+        bool hex = space != std::string::npos && ((line.size() - space - 1) % 8) == 0 && space + 1 < line.size();
+        if (hex) {
+            for (std::size_t k = space + 1; k < line.size(); ++k) {
+                if (!std::isxdigit(static_cast<unsigned char>(line[k]))) {
+                    hex = false;
+                    break;
+                }
+            }
+        }
+        if (!hex) {
+            out += line;
+        } else {
+            out.append(line, 0, space + 1);
+            for (std::size_t k = space + 1; k < line.size(); k += 8) {
+                out.append(line, k + 6, 2);
+                out.append(line, k + 4, 2);
+                out.append(line, k + 2, 2);
+                out.append(line, k, 2);
+            }
+        }
+        if (nl < text.size()) out.push_back('\n');
+        if (nl == text.size()) break;
+        start = nl + 1;
+    }
+    return out;
 }
 
 }  // namespace
@@ -378,7 +444,133 @@ int main(int argc, char **argv) {
         } else if (cmd == "edit-selftest") {
             if (argc < 4) throw std::runtime_error("edit-selftest <inputDir> <outDir>");
             std::printf("%s\n", fpk::edit::editSelfTest(argv[2], argv[3]).c_str());
+        } else if (cmd == "edit-preset") {
+            if (argc < 3) throw std::runtime_error("edit-preset <file>");
+            std::printf("%s\n", fpk::edit::presetPanelJson(argv[2]).c_str());
+        } else if (cmd == "edit-space") {
+            std::printf("%s", littleEndianFloatText(fpk::edit::spaceProbe()).c_str());
+        } else if (cmd == "edit-curve") {
+            if (argc < 3) throw std::runtime_error("edit-curve <text>");
+            std::printf("%s", littleEndianFloatText(fpk::edit::curveProbe(argv[2])).c_str());
+        } else if (cmd == "edit-xmp") {
+            if (argc < 4) throw std::runtime_error("edit-xmp <panel.json> <photo>");
+            const auto bytes = readAll(argv[2]);
+            std::printf("%s", fpk::edit::sidecarText(argv[3], std::string(bytes.begin(), bytes.end())).c_str());
+        } else if (cmd == "edit-jpegxmp") {
+            if (argc < 4) throw std::runtime_error("edit-jpegxmp read|pad|fit <file>");
+            const std::string which = argv[2];
+            if (which == "read") {
+                std::printf("%s", fpk::edit::jpegReadPacket(argv[3]).c_str());
+            } else {
+                const auto bytes = readAll(argv[3]);
+                const std::string packet(bytes.begin(), bytes.end());
+                if (which == "pad") std::printf("%s", fpk::edit::jpegWithoutPadding(packet).c_str());
+                else if (which == "fit") {
+                    const auto fitted = fpk::edit::jpegFitPacket(packet);
+                    for (unsigned char byte : fitted) std::printf("%02x", byte);
+                    std::printf("\n");
+                } else throw std::runtime_error("edit-jpegxmp read|pad|fit");
+            }
+        } else if (cmd == "edit-event") {
+            if (argc < 4) throw std::runtime_error("edit-event <op> <json> ...");
+            const auto bytes = readAll(argv[3]);
+            const auto store = fpk::editjson::parseJson(std::string(bytes.begin(), bytes.end()));
+            const std::string op = argv[2];
+            auto optional = [](const char *text) -> const fpk::editjson::Json * {
+                static fpk::editjson::Json number;
+                static fpk::editjson::Json cast;
+                if (!text || std::string(text) == "-") return nullptr;
+                const std::string body = text;
+                const auto comma = body.find(',');
+                if (comma == std::string::npos) {
+                    number.type = fpk::editjson::Json::Type::Number;
+                    number.n = std::strtod(text, nullptr);
+                    return &number;
+                }
+                cast.type = fpk::editjson::Json::Type::Array;
+                fpk::editjson::Json a;
+                a.type = fpk::editjson::Json::Type::Number;
+                a.n = std::strtod(body.c_str(), nullptr);
+                fpk::editjson::Json b = a;
+                b.n = std::strtod(body.c_str() + comma + 1, nullptr);
+                cast.a = {a, b};
+                return &cast;
+            };
+            if ((op == "peers" || op == "scene") && argc < 8) throw std::runtime_error("edit-event peers|scene <json> <name> <light> <stamp|-> <cast|->");
+            if (op == "peers") {
+                std::printf("%s\n", fpk::edit::dumpJson(fpk::edit::eventPeers(store, argv[4], argv[5], optional(argv[6]), optional(argv[7]))).c_str());
+            } else if (op == "scene") {
+                std::printf("%s\n", fpk::edit::eventSceneLight(store, argv[4], argv[5], optional(argv[6]), optional(argv[7])).c_str());
+            } else if (op == "balance") std::printf("%s\n", fpk::edit::dumpJson(fpk::edit::eventBalanceAnchor(store)).c_str());
+            else if (op == "skin") std::printf("%s\n", fpk::edit::dumpJson(fpk::edit::eventSkinAnchor(store)).c_str());
+            else if (op == "finish") std::printf("%s\n", fpk::edit::dumpJson(fpk::edit::eventFinishAnchor(store)).c_str());
+            else throw std::runtime_error("edit-event peers|scene|balance|skin|finish");
+        } else if (cmd == "edit-style") {
+            if (argc < 5) throw std::runtime_error("edit-style residual|suggest ...");
+            const auto first = readAll(argv[3]);
+            const auto second = readAll(argv[4]);
+            const auto left = fpk::editjson::parseJson(std::string(first.begin(), first.end()));
+            const auto right = fpk::editjson::parseJson(std::string(second.begin(), second.end()));
+            if (std::string(argv[2]) == "residual") {
+                std::printf("%s\n", fpk::edit::dumpJson(fpk::edit::styleResidual(left, right, argc > 5 && std::string(argv[5]) == "1")).c_str());
+            } else if (std::string(argv[2]) == "suggest") {
+                if (argc < 6) throw std::runtime_error("edit-style suggest <store.json> <features.json> <light> [skip]");
+                std::printf("%s\n", fpk::edit::dumpJson(fpk::edit::styleSuggest(left, right, argv[5], argc > 6 ? argv[6] : "")).c_str());
+            } else throw std::runtime_error("edit-style residual|suggest");
+        } else if (cmd == "edit-raw") {
+            std::printf("NOT-PORTED camera_raw pipeline.py develop() and raw_decode.py are not translated\n");
+        } else if (cmd == "edit-matte") {
+            std::printf("NOT-PORTED portrait.py detect_faces is not translated, so subject_matte GrabCut is not compared\n");
+        } else if (cmd == "edit-corrected") {
+            std::printf("NOT-PORTED auto_color.write_corrected is not translated (apply_portrait and plan_for_pixels are unread)\n");
+        } else if (cmd == "edit-open") {
+            if (argc < 4) throw std::runtime_error("edit-open <photo> <out.px>");
+            int edge = 0;
+            cv::Mat opened = fpk::edit::openForEdit(argv[2], 0, "color", &edge, nullptr).clone();
+            cv::Mat eight;
+            if (opened.type() == CV_8UC3) eight = opened;
+            else if (opened.type() == CV_32FC3) {
+                eight.create(opened.size(), CV_8UC3);
+                for (int y = 0; y < opened.rows; ++y) {
+                    const cv::Vec3f *in = opened.ptr<cv::Vec3f>(y);
+                    cv::Vec3b *o = eight.ptr<cv::Vec3b>(y);
+                    for (int x = 0; x < opened.cols; ++x)
+                        for (int c = 0; c < 3; ++c) {
+                            const float v = std::min(1.f, std::max(0.f, in[x][c]));
+                            o[x][c] = static_cast<unsigned char>(std::nearbyint(v * 255.f));
+                        }
+                }
+            } else throw std::runtime_error("edit-open picture is not RGB");
+            writePx(argv[3], PilImage::fromRgb(eight.data, eight.cols, eight.rows, static_cast<int>(eight.step)));
+        } else if (cmd == "edit-dehaze") {
+            if (argc < 4) throw std::runtime_error("edit-dehaze <edit-data.bin> <out.f32>");
+            fpk::edit::setEditDataPath(argv[2]);
+            cv::Mat rgb(8, 8, CV_32FC3);
+            for (int y = 0; y < 8; ++y)
+                for (int x = 0; x < 8; ++x)
+                    rgb.at<cv::Vec3f>(y, x) = cv::Vec3f(x / 7.f, y / 7.f, 0.25f);
+            const cv::Mat out = fpk::edit::dehaze(rgb, 0.5f, "srgb");
+            std::ofstream file(argv[3], std::ios::binary);
+            if (!file) throw std::runtime_error("edit-dehaze could not write");
+            for (int y = 0; y < out.rows; ++y) file.write(reinterpret_cast<const char *>(out.ptr<cv::Vec3f>(y)), out.cols * 3 * sizeof(float));
+        } else if (cmd == "edit-compose") {
+            if (argc < 5) throw std::runtime_error("edit-compose <edit-data.bin> <stages.json> <out.f32>");
+            fpk::edit::setEditDataPath(argv[2]);
+            const auto text = readAll(argv[3]);
+            if (!fpk::edit::writeComposedLut(std::string(text.begin(), text.end()), argv[4]))
+                throw std::runtime_error("edit-compose could not write the table");
+        } else if (cmd == "edit-grade") {
+            if (argc < 6) throw std::runtime_error("edit-grade <edit-data.bin> <photo> <panel.json> <out.px>");
+            fpk::edit::setEditDataPath(argv[2]);
+            const auto text = readAll(argv[4]);
+            int edge = 0;
+            cv::Mat rgb = fpk::edit::openForEdit(argv[3], 0, "color", &edge, nullptr);
+            cv::Mat graded = fpk::edit::applyGrade(rgb, fpk::editjson::parseJson(std::string(text.begin(), text.end())), "", "", edge).clone();
+            if (graded.type() != CV_8UC3) throw std::runtime_error("edit-grade output is not 8-bit RGB");
+            writePx(argv[5], PilImage::fromRgb(graded.data, graded.cols, graded.rows, static_cast<int>(graded.step)));
         } else {
+            int status = 2;
+            if (fpk::probe::dispatch(argc, argv, status)) return status;
             std::fprintf(stderr, "unknown command %s\n", cmd.c_str());
             return 2;
         }

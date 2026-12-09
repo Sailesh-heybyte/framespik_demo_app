@@ -13,7 +13,8 @@
 
 namespace fpk::edit {
 
-inline std::string pyFloat(double value) {
+// Panel float text. pyFloat(double) in pyjson.h returns PyJson; this is the string.
+inline std::string pyFloatText(double value) {
     if (!std::isfinite(value)) return "null";
     char buf[64];
     for (int prec = 1; prec <= 17; ++prec) {
@@ -40,7 +41,7 @@ inline std::string dumpJson(const fpk::editjson::Json &value) {
                     return buf;
                 }
             }
-            return pyFloat(value.n);
+            return pyFloatText(value.n);
         }
         case Json::Type::String: return fpk::editjson::quote(value.s);
         case Json::Type::Array: {

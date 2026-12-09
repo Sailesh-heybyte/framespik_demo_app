@@ -73,6 +73,13 @@ object FpkNative {
     external fun editSidecar(photoPath: String, panelJson: String): String
 
     /**
+     * Full corrected JPEG (desktop write_corrected). edit_api does not export that
+     * function yet, so the native side throws IOException("NOT-PORTED: ...").
+     */
+    @JvmStatic
+    external fun editWriteCorrected(photoPath: String, panelJson: String, outPath: String): String
+
+    /**
      * Debug builds only. Lists the fixed edit cases into [outDir]/manifest.json and does not
      * render. Release builds throw UnsupportedOperationException.
      */
